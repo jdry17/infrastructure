@@ -1,0 +1,225 @@
+# Torrent loader: downloads files from academic torrents and syncs them to S3.
+# Manual only - submit from the argo UI (or the cli), filling in the parameters:
+#   argo submit --from workflowtemplate/torrent -n main \
+#     -p torrent-urls=https://academictorrents.com/download/<hash>.torrent \
+#     -p file-pattern='*.zst' -p s3-directory=s3://orthogonalresearch-lkjsd \
+#     -p storage=2Ti
+#
+# qBittorrent runs as a sidecar rather than a service: it shares the pod's
+# network namespace (so the loader reaches it on localhost) and the download
+# volume, and argo tears it down when the loader exits.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qbittorrent-config
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+data:
+  qBittorrent.conf: |
+    [LegalNotice]
+    Accepted=true
+
+    [Preferences]
+    # The loader sidecar shares this pod's network namespace, so it connects
+    # from 127.0.0.1. Bypassing auth for localhost lets us skip credentials
+    # entirely (see https://wiki.archlinux.org/title/QBittorrent and
+    # https://github.com/qbittorrent/qBittorrent/wiki/Explanation-of-Options-in-qBittorrent#web-ui).
+    WebUI\LocalHostAuth=false
+    WebUI\Address=*
+    WebUI\Port=8080
+    # qBittorrent 5.x defaults new torrents to stopped; the loader explicitly
+    # adds them paused, sets per-file priorities, then resumes, so this is a
+    # belt-and-braces default for any other tooling that might add torrents.
+    Queueing\QueueingEnabled=false
+    Downloads\SavePath=/data
+    Downloads\PreAllocation=false
+
+---
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: torrent
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  imagePullSecrets:
+    - name: registry-credentials
+  arguments:
+    parameters:
+      # the cli's repeatable --torrent-url is given here as a comma-separated
+      # list, e.g. "https://academictorrents.com/download/<hash>.torrent,https://..."
+      - name: torrent-urls
+        value: ""
+      # fnmatch pattern selecting which files inside the torrent to fetch
+      - name: file-pattern
+        value: "*"
+      - name: s3-directory
+        value: "s3://orthogonalresearch-lkjsd"
+      # seconds to wait for a single file to finish downloading before giving up.
+      # empty means wait indefinitely
+      - name: file-wait-timeout
+        value: ""
+      # size of the scratch volume, as a k8s quantity ("600Gi", "2Ti"). must be
+      # comfortably larger than the biggest single file in the torrent - see the
+      # volume below
+      - name: storage
+        value: 600Gi
+  # the volume's disk is released as soon as the workflow succeeds - it is owned by
+  # the pod (see below), so gc'ing the pod gc's the claim. failed pods are kept so
+  # their logs can still be read; deleting the workflow then frees the disk
+  podGC:
+    strategy: OnWorkflowSuccess
+  volumes:
+    - name: pytrade-config
+      configMap:
+        name: pytrade-config
+    - name: qbittorrent-config
+      configMap:
+        name: qbittorrent-config
+    # scratch space for the torrent currently in flight. the loader downloads one
+    # matched file at a time and deletes the torrent (with its files) after each
+    # upload, so this only has to hold the largest single file plus qBittorrent's
+    # partfile. one volume per pod rather than a shared claim - it is ReadWriteOnce,
+    # so a shared claim would pin every instance to a single node.
+    #
+    # this is a generic ephemeral volume rather than a spec.volumeClaimTemplates
+    # entry because the size has to be a parameter: the crd validates claim
+    # templates against the k8s quantity regex, which a {{...}} placeholder
+    # fails, so the manifest would be rejected at apply time. k8s provisions the
+    # claim with the pod (naming it <pod-name>-torrent-data) and deletes it
+    # with the pod. the size below is only ever a placeholder to satisfy that same
+    # regex - podSpecPatch overwrites it with the storage parameter before the pod
+    # is created
+    - name: torrent-data
+      ephemeral:
+        volumeClaimTemplate:
+          spec:
+            accessModes:
+              - ReadWriteOnce
+            resources:
+              requests:
+                storage: 1Gi
+  templates:
+    - name: main
+      metadata:
+        labels:
+          app: torrent
+          type: loader
+      activeDeadlineSeconds: 604800  # 168h (7d)
+      # podSpecPatch is a plain string, merged into the pod spec once the parameters
+      # have been substituted, so it is the one place a quantity can be templated.
+      # the patch is a strategic merge and volumes merge on name, so this only
+      # replaces the placeholder size in the volume declared above
+      podSpecPatch: |
+        volumes:
+          - name: torrent-data
+            ephemeral:
+              volumeClaimTemplate:
+                spec:
+                  resources:
+                    requests:
+                      storage: "{{workflow.parameters.storage}}"
+      container:
+        image: "<% loaders_image %>"
+        imagePullPolicy: Always
+        workingDir: /usr/local/app/loaders/loaders/ad_hoc/torrent
+        command: ["/bin/sh", "-c"]
+        # parameters arrive as env vars rather than being interpolated into the
+        # script, so values containing spaces or glob characters survive intact.
+        # the argument list is built up in "$@" for the same reason - splitting the
+        # comma-separated url list needs IFS, not word splitting
+        args:
+          - |
+            set -eu
+            # qbittorrent-api only catches the stdlib json errors, so simplejson
+            # being importable makes it blow up on qBittorrent's non-json replies
+            pip uninstall -y simplejson
+            until python -c "import socket; socket.create_connection(('localhost', 8080), 5)" 2>/dev/null; do
+              echo "waiting for qbittorrent webui..."
+              sleep 5
+            done
+            IFS=,
+            set --
+            for u in $TORRENT_URLS; do
+              if [ -n "$u" ]; then set -- "$@" --torrent-url "$u"; fi
+            done
+            unset IFS
+            set -- "$@" --file-pattern "$FILE_PATTERN" --s3-directory "$S3_DIRECTORY"
+            # host/port and download dir are fixed by the sidecar and the volume mount
+            set -- "$@" --qbt-host localhost --qbt-port 8080 --download-dir /data
+            if [ -n "$FILE_WAIT_TIMEOUT" ]; then set -- "$@" --file-wait-timeout "$FILE_WAIT_TIMEOUT"; fi
+            echo "python main.py $*"
+            exec python main.py "$@"
+        env:
+          - name: TORRENT_URLS
+            value: "{{workflow.parameters.torrent-urls}}"
+          - name: FILE_PATTERN
+            value: "{{workflow.parameters.file-pattern}}"
+          - name: S3_DIRECTORY
+            value: "{{workflow.parameters.s3-directory}}"
+          - name: FILE_WAIT_TIMEOUT
+            value: "{{workflow.parameters.file-wait-timeout}}"
+          - name: PYTRADE_PROFILE
+            value: main
+          - name: PYTRADE_CONFIG_PATH
+            value: /etc/pytrade/config.yml
+          - name: PYTRADE_POSTGRES_APPLICATION_NAME
+            value: torrent-loader
+        resources:
+          requests:
+            cpu: "1"
+            memory: 1Gi
+          limits:
+            memory: 1Gi
+        volumeMounts:
+          - name: pytrade-config
+            mountPath: /etc/pytrade
+            readOnly: true
+          - name: torrent-data
+            mountPath: /data
+      sidecars:
+        - name: qbittorrent
+          image: linuxserver/qbittorrent:5.2.3
+          # the command has to be stated rather than left to the image's entrypoint:
+          # the emissary executor needs to know it up front, and for an image it has
+          # not indexed it reads the manifest from the registry using this namespace's
+          # imagePullSecrets - which the controller's service account may not read.
+          #
+          # it also has to bypass the image's /init: linuxserver images boot through
+          # s6-overlay, which aborts with "can only run as pid 1", and under emissary
+          # pid 1 is always argo's own executor. running the daemon directly is
+          # equivalent here - s6 only drops privileges to PUID/PGID (hence no PUID,
+          # PGID or WEBUI_PORT below, they are read by that init and nothing else) and
+          # waits for the web ui, which the loader does for itself. the config file is
+          # still picked up: the image sets XDG_CONFIG_HOME=/config, so qbittorrent
+          # reads the mount below
+          command: ["/app/qbittorrent-nox", "--webui-port=8080"]
+          ports:
+            - containerPort: 8080
+            - containerPort: 6881
+              protocol: TCP
+            - containerPort: 6881
+              protocol: UDP
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              memory: 4Gi
+          volumeMounts:
+            - name: qbittorrent-config
+              mountPath: /config/qBittorrent/qBittorrent.conf
+              subPath: qBittorrent.conf
+            - name: torrent-data
+              mountPath: /data

@@ -1,0 +1,56 @@
+# glassdoor/employers loader: maps each stocks_v2 company to its Glassdoor
+# employer id by name, writing GLASSDOOR_EMPLOYER_ID mappings.
+#
+# Manual only - company names change rarely enough that this is run once and
+# again by hand when needed, so it is a template to submit rather than a cron:
+#
+#   argo submit --from workflowtemplate/glassdoor-employers -n main
+#
+# Not time series, so it runs over sentinel times with --reload. Lookups go
+# through the rotating residential proxy, since Cloudflare rate limits a single
+# IP quickly; keys restricts the run to a few stock ids, pipe-separated.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: glassdoor-employers
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: keys, value: ""}
+      - {name: max-workers, value: "10"}
+      - {name: batch-size, value: "20"}
+  templates:
+    - name: main
+      steps:
+        - - name: load
+            templateRef: {name: azalea, template: main}
+            arguments:
+              parameters:
+                - {name: dataset, value: "glassdoor/employers"}
+                - {name: start-time, value: "1900-01-01"}
+                - {name: end-time, value: "2100-01-01"}
+                - {name: reload, value: "false"}
+                - {name: update-keys, value: "true"}
+                - {name: keys, value: "{{workflow.parameters.keys}}"}
+                - name: variables
+                  value: |-
+                    max_workers={{workflow.parameters.max-workers}}
+                    batch_size={{workflow.parameters.batch-size}}
+                    http_proxy=<% socks5_uk_rotating_res_proxy %>
+                    https_proxy=<% socks5_uk_rotating_res_proxy %>
+                - {name: cpu-request, value: "250m"}
+                - {name: memory-request, value: "500Mi"}
+                - {name: memory-limit, value: "1Gi"}
+                - {name: active-deadline-seconds, value: "21600"}  # 6h

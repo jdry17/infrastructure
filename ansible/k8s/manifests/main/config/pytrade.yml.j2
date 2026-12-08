@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pytrade-config
+  namespace: {{ k8s_namespace }}
+data:
+  config.yml: |-
+    main:
+      postgres_host: {{ postgres_host }}
+      postgres_port: {{ postgres_port }}
+      postgres_user: {{ postgres_user }}
+      postgres_password: {{ postgres_password }}
+      postgres_database: {{ postgres_database }}
+      valkey_host: {{ valkey_host }}
+      valkey_port: {{ valkey_port }}
+      valkey_password: {{ valkey_password }}
+      valkey_user: {{ valkey_user }}
+      valkey_database: {{ valkey_database }}
+      s3_endpoint: https://{{ s3_endpoint }}
+      s3_access_key: {{ s3_access_key }}
+      s3_secret: {{ s3_secret_access_key }}
+      snowflake_user: {{ snowflake_user }}
+      snowflake_password: {{ snowflake_password }}
+      snowflake_account: {{ snowflake_account }}
+      snowflake_warehouse: {{ snowflake_warehouse }}
+      arctic_uri: >
+        s3s://{{ s3_endpoint }}:{{ arctic_s3_bucket }}?
+        {%- set params = [] -%}
+        {%- if s3_access_key is defined -%}
+          {%- set _ = params.append('access=' ~ s3_access_key) -%}
+        {%- endif -%}
+        {%- if s3_secret_access_key is defined -%}
+          {%- set _ = params.append('secret=' ~ s3_secret_access_key) -%}
+        {%- endif -%}
+        {%- if arctic_path_prefix is defined -%}
+          {%- set _ = params.append('path_prefix=' ~ arctic_path_prefix) -%}
+        {%- endif -%}
+        {%- if s3_port is defined -%}
+          {%- set _ = params.append('port=' ~ s3_port) -%}
+        {%- endif -%}
+        {{ params | join('&') }}

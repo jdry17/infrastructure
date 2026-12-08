@@ -1,0 +1,81 @@
+# Europe universe graph, migrated from the europe-universe-graph cronjob.
+# Regions are deliberately separate workflows staggered by schedule (as the
+# original cronjobs were); universe graphs use the topic graph output from the
+# global workflow's earlier slot.
+#
+# The graph run + stock_screen refresh are factored out into
+# workflows/core/universe-graph-europe.yml, a WorkflowTemplate that can also
+# be submitted standalone (argo submit --from workflowtemplate/universe-graph-europe);
+# this cron workflow just templateRef's it, passing through the same
+# nodes/excludes/resume overrides.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: europe
+  namespace: <% k8s_namespace %>
+  labels:
+    group: core
+spec:
+  workflowMetadata:
+    labels:
+      group: core
+  schedules:
+    - "0 8 * * 1-5"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # comma-separated, e.g. "postgres/a,postgres/b". Override for an ad hoc
+        # run with `argo submit --from cronworkflow/europe -p nodes=postgres/foo`.
+        # only compute postgres nodes so intermediate nodes aren't stored in memory
+        - name: nodes
+          value: "postgres/*"
+        # need * below to exclude live portfolio as well
+        - name: excludes
+          value: ""
+        # "false" drops --resume, forcing a full recompute instead of using
+        # stored data. Override per ad hoc run with `-p resume=false`.
+        - name: resume
+          value: "true"
+          enum: ["true", "false"]
+    imagePullSecrets:
+      - name: registry-credentials
+    volumes:
+      - name: pytrade-config
+        configMap:
+          name: pytrade-config
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - name: universe-graph
+              templateRef:
+                name: universe-graph-europe
+                template: main
+              arguments:
+                parameters:
+                  - name: nodes
+                    value: "{{workflow.parameters.nodes}}"
+                  - name: excludes
+                    value: "{{workflow.parameters.excludes}}"
+                  - name: resume
+                    value: "{{workflow.parameters.resume}}"
+            # prunes arctic snapshots and signal_values rows from runs prior
+            # to the one this workflow just wrote; see workflows/core/graph-cleanup.yml
+            - name: cleanup-old-runs
+              templateRef:
+                name: graph-cleanup
+                template: main
+              arguments:
+                parameters:
+                  - name: graph
+                    value: universe/europe
+              dependencies:
+                - universe-graph

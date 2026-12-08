@@ -1,0 +1,24 @@
+server:
+  # no login required; UI acts with the server's service account. Fine while
+  # access is only via kubectl port-forward - revisit if ever exposed via ingress.
+  authModes:
+    - server
+
+controller:
+  # make workflows submitted without an explicit serviceAccountName (e.g. the
+  # example workflows in the UI) run as the argo-workflow SA created below,
+  # rather than the namespace default SA which lacks workflow permissions
+  workflowDefaults:
+    spec:
+      serviceAccountName: argo-workflow
+  # namespaces where workflows run; the chart creates the argo-workflow SA and
+  # RBAC in each of these in addition to the release namespace
+  workflowNamespaces:
+    - {{ k8s_namespace }}
+
+# service account + RBAC for the pods that workflows run as
+workflow:
+  serviceAccount:
+    create: true
+  rbac:
+    create: true

@@ -1,0 +1,137 @@
+# Social Blade scraper: one task per platform, chained rather than run in
+# parallel because they share one Social Blade login, which is per-session
+# rather than per-request.
+#
+# The loader itself is workflows/data/base.yml (the azalea WorkflowTemplate).
+# The three tasks are near-identical by design: no per-platform WorkflowTemplate
+# in between, so this reads the same way as every other workflow here, at the
+# cost of repeating a dozen arguments three times.
+#
+# youtube previously asked for 500m/1Gi/2Gi against 1/2Gi/3Gi for the other two;
+# merged to the larger, since the difference never justified separate sizing.
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+# Jobs: youtube, instagram, tiktok.
+#
+# argo submit --from cronworkflow/social-blade -n main --entrypoint youtube -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: social-blade
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 21 * * 5"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: youtube, template: youtube}
+            - name: instagram
+              template: instagram
+              dependencies: [youtube]
+            - name: tiktok
+              template: tiktok
+              dependencies: [instagram]
+
+      - name: youtube
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "social_blade/youtube"}
+                  - {name: start-time, value: "2017-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "7D"}
+                  - {name: buffer-period, value: "6H"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      use_xvfb=true
+                      email=<% social_blade_email %>
+                      password=<% social_blade_password %>
+                      proxy=socks5://gost-service.main:11080
+                      driver_user_data_dir=/tmp/chrome-profile
+                      vnc_port=5900
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "2Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "604800"}  # 7d
+
+      - name: instagram
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "social_blade/instagram"}
+                  - {name: start-time, value: "2017-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "7D"}
+                  - {name: buffer-period, value: "6H"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      use_xvfb=true
+                      email=<% social_blade_email %>
+                      password=<% social_blade_password %>
+                      proxy=socks5://gost-service.main:11080
+                      driver_user_data_dir=/tmp/chrome-profile
+                      vnc_port=5900
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "2Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "604800"}  # 7d
+
+      - name: tiktok
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "social_blade/tiktok"}
+                  - {name: start-time, value: "2017-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "7D"}
+                  - {name: buffer-period, value: "6H"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      use_xvfb=true
+                      email=<% social_blade_email %>
+                      password=<% social_blade_password %>
+                      proxy=socks5://gost-service.main:11080
+                      driver_user_data_dir=/tmp/chrome-profile
+                      vnc_port=5900
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "2Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "604800"}  # 7d

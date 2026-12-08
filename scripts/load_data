@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ENV_NAME="${ENV:-prod}"
+K8S_DIR="$SCRIPT_DIR/../ansible/k8s"
+ENV_FILE="$SCRIPT_DIR/../ansible/env/${ENV_NAME}.yml"
+KUBECONFIG_FILE="$K8S_DIR/configs/${ENV_NAME}.yml"
+CHART_DIR="$K8S_DIR/helm/charts/loader"
+VALUES_DIR="$K8S_DIR/helm/values/loaders"
+
+APPLY=false
+HELM_SET_ARGS=()
+
+if [[ $# -lt 1 ]]; then
+    echo "Usage: load_data <dataset> [options]" >&2
+    echo "" >&2
+    echo "Options:" >&2
+    echo "  --start-time TIME                    Start time ('now', 'now - 1d', or ISO date)" >&2
+    echo "  --end-time TIME                      End time ('now', 'now - 1h', or ISO date)" >&2
+    echo "  --settling-period DURATION           Settling period" >&2
+    echo "  --buffer-period DURATION             Buffer period" >&2
+    echo "  --span-size SIZE                     Span size" >&2
+    echo "  --key/-k KEY                         Key (repeatable)" >&2
+    echo "  --label/-l LABEL                     Label (repeatable)" >&2
+    echo "  --variable/-v NAME=VALUE             Extra variable (repeatable)" >&2
+    echo "  --reload                             Reload flag" >&2
+    echo "  --update-keys                        Update keys flag" >&2
+    echo "  --raise-if-error BOOL                Raise if error (true/false)" >&2
+    echo "  --allow-data-outside-span-period BOOL" >&2
+    echo "  --apply                              Deploy to k8s (default: print manifest)" >&2
+    echo "" >&2
+    echo "Available datasets:" >&2
+    for f in "$VALUES_DIR"/*.yml.j2; do
+        echo "  $(basename "$f" .yml.j2)" >&2
+    done
+    exit 1
+fi
+
+DATASET="$1"
+shift
+
+# Parse remaining args
+_START_TIME=""
+_END_TIME=""
+_KEYS=()
+_LABELS=()
+_VARIABLES=()
+_SETTLING_PERIOD=""
+_BUFFER_PERIOD=""
+_RELOAD=false
+_SPAN_SIZE=""
+_RAISE_IF_ERROR=""
+_ALLOW_OUTSIDE=""
+_UPDATE_KEYS=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --apply)
+            APPLY=true; shift ;;
+        --start-time)
+            _START_TIME="$2"; shift 2 ;;
+        --end-time)
+            _END_TIME="$2"; shift 2 ;;
+        --key|-k)
+            _KEYS+=("$2"); shift 2 ;;
+        --label|-l)
+            _LABELS+=("$2"); shift 2 ;;
+        --variable|-v)
+            _VARIABLES+=("$2"); shift 2 ;;
+        --settling-period)
+            _SETTLING_PERIOD="$2"; shift 2 ;;
+        --buffer-period)
+            _BUFFER_PERIOD="$2"; shift 2 ;;
+        --reload)
+            _RELOAD=true; shift ;;
+        --span-size)
+            _SPAN_SIZE="$2"; shift 2 ;;
+        --raise-if-error)
+            _RAISE_IF_ERROR="$2"; shift 2 ;;
+        --allow-data-outside-span-period)
+            _ALLOW_OUTSIDE="$2"; shift 2 ;;
+        --update-keys)
+            _UPDATE_KEYS=true; shift ;;
+        *)
+            echo "Error: unknown argument '$1'" >&2
+            exit 1 ;;
+    esac
+done
+
+# Build --set args from parsed options
+[[ -n "$_START_TIME" ]]       && HELM_SET_ARGS+=(--set "startTime=$_START_TIME")
+[[ -n "$_END_TIME" ]]         && HELM_SET_ARGS+=(--set "endTime=$_END_TIME")
+[[ -n "$_SETTLING_PERIOD" ]]  && HELM_SET_ARGS+=(--set "settlingPeriod=$_SETTLING_PERIOD")
+[[ -n "$_BUFFER_PERIOD" ]]    && HELM_SET_ARGS+=(--set "bufferPeriod=$_BUFFER_PERIOD")
+[[ -n "$_SPAN_SIZE" ]]        && HELM_SET_ARGS+=(--set "spanSize=$_SPAN_SIZE")
+[[ -n "$_RAISE_IF_ERROR" ]]   && HELM_SET_ARGS+=(--set "raiseIfError=$_RAISE_IF_ERROR")
+[[ -n "$_ALLOW_OUTSIDE" ]]    && HELM_SET_ARGS+=(--set "allowDataOutsideSpanPeriod=$_ALLOW_OUTSIDE")
+[[ "$_RELOAD" == true ]]      && HELM_SET_ARGS+=(--set "reload=true")
+[[ "$_UPDATE_KEYS" == true ]] && HELM_SET_ARGS+=(--set "updateKeys=true")
+
+if [[ ${#_KEYS[@]} -gt 0 ]]; then
+    _KEYS_STR=$(IFS=,; echo "${_KEYS[*]}")
+    HELM_SET_ARGS+=(--set "keys={$_KEYS_STR}")
+fi
+
+if [[ ${#_LABELS[@]} -gt 0 ]]; then
+    _LABELS_STR=$(IFS=,; echo "${_LABELS[*]}")
+    HELM_SET_ARGS+=(--set "labels={$_LABELS_STR}")
+fi
+
+for _var in "${_VARIABLES[@]}"; do
+    _name="${_var%%=*}"
+    _value="${_var#*=}"
+    HELM_SET_ARGS+=(--set "variables.$_name=$_value")
+done
+
+LOADER="${DATASET//\//-}"
+LOADER="${LOADER//_/-}"
+LOADER="${LOADER,,}"
+VALUES_FILE="$VALUES_DIR/${LOADER}.yml.j2"
+if [[ ! -f "$VALUES_FILE" ]]; then
+    echo "Error: no values file found for dataset '$DATASET'" >&2
+    echo "Expected: $VALUES_FILE" >&2
+    exit 1
+fi
+
+read_env_file() {
+    if head -1 "$ENV_FILE" | grep -q '^\$ANSIBLE_VAULT'; then
+        ansible-vault view "$ENV_FILE" --vault-password-file "$SCRIPT_DIR/../ansible/vault_pass.txt"
+    else
+        cat "$ENV_FILE"
+    fi
+}
+
+# Render the Jinja2 values file using variables from the Ansible env file
+TMPFILE=$(mktemp /tmp/loader-values-XXXX.yml)
+trap "rm -f $TMPFILE" EXIT
+
+python3 - <<EOF > "$TMPFILE"
+import subprocess, yaml, jinja2
+
+try:
+    result = subprocess.run(
+        ['ansible-vault', 'view', '$ENV_FILE',
+         '--vault-password-file', '$SCRIPT_DIR/../ansible/vault_pass.txt'],
+        capture_output=True, text=True, check=True,
+    )
+    content = result.stdout
+except subprocess.CalledProcessError:
+    with open('$ENV_FILE') as f:
+        content = f.read()
+
+env_vars = yaml.safe_load(content)
+
+with open("$VALUES_FILE") as f:
+    tmpl = jinja2.Template(f.read())
+
+print(tmpl.render(**env_vars))
+EOF
+
+NAMESPACE=$(read_env_file | python3 -c "import sys, yaml; print(yaml.safe_load(sys.stdin)['k8s_namespace'])")
+
+MANIFEST=$(helm template "adhoc-${LOADER}" \
+    "$CHART_DIR" \
+    --namespace "$NAMESPACE" \
+    --values "$TMPFILE" \
+    --set oneOff=true \
+    --set suspend=false \
+    "${HELM_SET_ARGS[@]+"${HELM_SET_ARGS[@]}"}")
+
+if [[ "$APPLY" == "true" ]]; then
+    echo "Deploying one-off job for '$DATASET' ($LOADER) in namespace '$NAMESPACE'..."
+    echo "$MANIFEST" | kubectl apply \
+        --namespace "$NAMESPACE" \
+        --kubeconfig "$KUBECONFIG_FILE" \
+        -f -
+else
+    echo "$MANIFEST"
+fi

@@ -1,0 +1,175 @@
+# trustpilot/reviews loader: every review of the domains the topic graph tracks, into
+# azalea.trustpilot_reviews, logged out (trustpilot/reviews_auth, which fills what it
+# can't reach logged in, is trustpilot-reviews-auth, below).
+#
+# A WorkflowTemplate, run ad hoc -- the backfill, and then regular runs over the last
+# week or two (run several at once, on different keys or labels, to go faster: each
+# is its own IP):
+#
+#   argo submit --from workflowtemplate/trustpilot-reviews -n main
+#   argo submit --from workflowtemplate/trustpilot-reviews -n main \
+#     -p start-time="now - 14d" -p reload=true
+#
+# Runs on azalea's main-gost template: the browser goes through the gost sidecar to a
+# sticky residential proxy, trustpilot_proxy_template, as
+# user_country-GB_session-{session}_lifetime-1200:pass@resi.floxy.io:1337: no
+# scheme, and {session} left for the loader to fill in. Each browser the loader
+# starts is on a new session, and so a new IP. Its display is served over VNC on 5900.
+#
+# A single window: building a domain's partitions gets all its reviews at once, so
+# smaller spans would only build them again. A domain that keeps failing is left
+# without a span and picked up by the next run.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: trustpilot-reviews
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: keys, value: ""}
+      - {name: labels, value: ""}
+      - {name: start-time, value: "2000-01-01"}
+      - {name: end-time, value: "now"}
+      - {name: settling-period, value: ""}
+      - {name: reload, value: "false", enum: ["true", "false"]}
+      - {name: driver-max-tries, value: "5"}
+      - {name: transient-tries, value: "3"}
+      # skip, without a span, domains with more reviews than this; empty for no limit
+      - {name: max-total-reviews, value: ""}
+      - {name: max-per-minute, value: "300"}
+      # user:pass@host:port, with {session} where a session id goes for a proxy rotating
+      # IPs by session (a new one each time a browser starts), as the default
+      - {name: proxy, value: "<% trustpilot_proxy_template %>"}
+      - {name: cpu-request, value: "1"}
+      - {name: memory-request, value: "2Gi"}
+      - {name: memory-limit, value: "3Gi"}
+      - {name: update-keys, value: "false", enum: ["true", "false"]}
+  templates:
+    - name: main
+      steps:
+        - - name: load
+            templateRef: {name: azalea, template: main-gost}
+            arguments:
+              parameters:
+                - {name: dataset, value: "trustpilot/reviews"}
+                - {name: start-time, value: "{{workflow.parameters.start-time}}"}
+                - {name: end-time, value: "{{workflow.parameters.end-time}}"}
+                - {name: settling-period, value: "{{workflow.parameters.settling-period}}"}
+                - {name: reload, value: "{{workflow.parameters.reload}}"}
+                - {name: update-keys, value: "{{workflow.parameters.update-keys}}"}
+                - {name: keys, value: "{{workflow.parameters.keys}}"}
+                - {name: labels, value: "{{workflow.parameters.labels}}"}
+                - name: variables
+                  value: |-
+                    proxy={{workflow.parameters.proxy}}
+                    gost_url=http://127.0.0.1:18081
+                    gost_proxy=127.0.0.1:18080
+                    use_xvfb=true
+                    vnc_port=5900
+                    driver_max_tries={{workflow.parameters.driver-max-tries}}
+                    kill_chrome_procs=true
+                    transient_tries={{workflow.parameters.transient-tries}}
+                    max_total_reviews={{workflow.parameters.max-total-reviews}}
+                    max_per_minute={{workflow.parameters.max-per-minute}}
+                - {name: cpu-request, value: "{{workflow.parameters.cpu-request}}"}
+                - {name: memory-request, value: "{{workflow.parameters.memory-request}}"}
+                - {name: memory-limit, value: "{{workflow.parameters.memory-limit}}"}
+                - {name: active-deadline-seconds, value: "604800"}  # 7d
+---
+# trustpilot/reviews_auth loader: the reviews of trustpilot/reviews' partitions that it
+# couldn't reach logged out -- those past a partition's 200th -- got from a browser
+# logged in to Trustpilot as email, into azalea.trustpilot_reviews.
+#
+# A WorkflowTemplate, run ad hoc -- after trustpilot/reviews' backfill, then once or
+# twice a year. Always over all of time, with reload: it picks partitions by when
+# trustpilot/reviews fetched them, but a partition's missing reviews are old ones, which
+# a narrower window would drop (see the loaders' README):
+#
+#   argo submit --from workflowtemplate/trustpilot-reviews-auth -n main \
+#     -p email=info+tp1@orthogonalresearch.com
+#
+# It logs in, signing email up if it has no account, with a code Trustpilot emails to
+# it, read from the Outlook mailbox ms-mailbox (email's own if it's a plus address of
+# it, e.g. info+tp1@ is delivered to info@). With nothing to get for a domain, it
+# starts no browser.
+#
+# Runs on azalea's main-gost template, as trustpilot-reviews does.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: trustpilot-reviews-auth
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: keys, value: ""}
+      - {name: labels, value: ""}
+      - {name: start-time, value: "2000-01-01"}
+      - {name: end-time, value: "now"}
+      - {name: reload, value: "true", enum: ["true", "false"]}
+      - {name: email, value: "info+abcdef@orthogonalresearch.com"}
+      - {name: ms-mailbox, value: "info@orthogonalresearch.com"}
+      - {name: driver-max-tries, value: "5"}
+      - {name: transient-tries, value: "3"}
+      - {name: max-per-minute, value: "300"}
+      # user:pass@host:port, with {session} where a session id goes for a proxy rotating
+      # IPs by session (a new one each time a browser starts), as the default
+      - {name: proxy, value: "<% trustpilot_proxy_template %>"}
+      - {name: cpu-request, value: "1"}
+      - {name: memory-request, value: "2Gi"}
+      - {name: memory-limit, value: "3Gi"}
+      - {name: update-keys, value: "false", enum: ["true", "false"]}
+  templates:
+    - name: main
+      steps:
+        - - name: load
+            templateRef: {name: azalea, template: main-gost}
+            arguments:
+              parameters:
+                - {name: dataset, value: "trustpilot/reviews_auth"}
+                - {name: start-time, value: "{{workflow.parameters.start-time}}"}
+                - {name: end-time, value: "{{workflow.parameters.end-time}}"}
+                - {name: reload, value: "{{workflow.parameters.reload}}"}
+                - {name: update-keys, value: "{{workflow.parameters.update-keys}}"}
+                - {name: keys, value: "{{workflow.parameters.keys}}"}
+                - {name: labels, value: "{{workflow.parameters.labels}}"}
+                - name: variables
+                  value: |-
+                    email={{workflow.parameters.email}}
+                    ms_mailbox={{workflow.parameters.ms-mailbox}}
+                    ms_client_id=<% ms_client_id %>
+                    ms_authority=<% ms_authority %>
+                    ms_secret=<% ms_secret %>
+                    proxy={{workflow.parameters.proxy}}
+                    gost_url=http://127.0.0.1:18081
+                    gost_proxy=127.0.0.1:18080
+                    use_xvfb=true
+                    vnc_port=5900
+                    driver_max_tries={{workflow.parameters.driver-max-tries}}
+                    kill_chrome_procs=true
+                    transient_tries={{workflow.parameters.transient-tries}}
+                    max_per_minute={{workflow.parameters.max-per-minute}}
+                - {name: cpu-request, value: "{{workflow.parameters.cpu-request}}"}
+                - {name: memory-request, value: "{{workflow.parameters.memory-request}}"}
+                - {name: memory-limit, value: "{{workflow.parameters.memory-limit}}"}
+                - {name: active-deadline-seconds, value: "604800"}  # 7d

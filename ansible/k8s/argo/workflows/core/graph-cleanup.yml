@@ -1,0 +1,118 @@
+# Runner for graphs.utils cleanup helpers: deletes every arctic snapshot in a
+# graph's library except the latest one, prunes every symbol's non-current
+# non-snapshotted versions (deleting a snapshot alone does not free the
+# versions it referenced unless they're also pruned/deleted - see TECH-505),
+# and (for graphs tracked in graph_runs, i.e. not the topic graph) every
+# signal_values and stock_topic_weights row from prior runs of that graph.
+#
+# Called as the last step of each region's universe graph (north-america.yml
+# etc.) and of the topic graph (global.yml). Can also be submitted directly
+# from the argo UI, picking the graph, for an ad hoc run.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: graph-cleanup
+  namespace: <% k8s_namespace %>
+  labels:
+    group: core
+spec:
+  workflowMetadata:
+    labels:
+      group: core
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - name: graph
+        value: "universe/north_america"
+        enum: ["universe/north_america", "universe/europe", "universe/asia_pacific", "topic"]
+  imagePullSecrets:
+    - name: registry-credentials
+  volumes:
+    - name: pytrade-config
+      configMap:
+        name: pytrade-config
+  templates:
+    - name: main
+      inputs:
+        parameters:
+          # defaulted so the template can be submitted directly, where there's
+          # no caller to supply an argument; a templateRef'd caller (the region
+          # cron workflows) overrides this per call instead
+          - name: graph
+            value: "{{workflow.parameters.graph}}"
+      metadata:
+        labels:
+          app: graph-cleanup
+          type: graph
+      activeDeadlineSeconds: 86400  # 1D
+      container:
+        image: <% graph_image %>
+        imagePullPolicy: Always
+        command: ["python", "-c"]
+        args:
+          - |
+            import logging
+            logging.basicConfig(
+                format="[%(asctime)s] %(levelname)-4s %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+                level=logging.INFO,
+            )
+
+            import os
+            from pytrade.data.postgres import sqlalchemy_engine
+            from graphs.utils import (
+                get_latest_graph_run, get_latest_snap,
+                delete_old_snaps, prune_old_versions, delete_old_signal_values,
+                delete_old_stock_topic_weights,
+            )
+
+            graph = os.environ["GRAPH"]
+            library = f"graphs/{graph}"
+
+            with sqlalchemy_engine().connect() as conn:
+                run_id, snap = get_latest_graph_run(conn, graph)
+
+            if run_id is None:
+                snap = get_latest_snap(library)
+                print(f"No graph_runs found for {graph!r}; using latest arctic"
+                      f" snapshot instead: {snap}")
+            else:
+                print(f"Latest graph run for {graph}: run_id={run_id}, snap={snap}")
+
+            delete_old_snaps(library, snap)
+            prune_old_versions(library)
+
+            if run_id is not None:
+                with sqlalchemy_engine().connect() as conn:
+                    delete_old_signal_values(conn, graph, run_id)
+                    delete_old_stock_topic_weights(conn, graph, run_id)
+            else:
+                print(f"No graph_runs tracking for {graph!r}; skipping"
+                      f" signal_values and stock_topic_weights cleanup")
+        env:
+          - name: GRAPH
+            value: "{{inputs.parameters.graph}}"
+          - name: PYTRADE_PROFILE
+            value: main
+          - name: PYTRADE_CONFIG_PATH
+            value: /etc/pytrade/config.yml
+          - name: PYTRADE_POSTGRES_APPLICATION_NAME
+            value: graph-cleanup
+          # suppress Pickling metadata arctic messages
+          - name: ARCTICDB_PickledMetadata_loglevel_str
+            value: DEBUG
+        resources:
+          requests:
+            cpu: 100m
+            memory: 500Mi
+          limits:
+            memory: 1Gi
+        volumeMounts:
+          - name: pytrade-config
+            mountPath: /etc/pytrade
+            readOnly: true

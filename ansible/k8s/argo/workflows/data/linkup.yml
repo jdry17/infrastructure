@@ -1,0 +1,179 @@
+# Linkup loaders, migrated from the helm loader cronjobs and the ad hoc
+# linkup-company-* manifests. company-metadata, soc-counts and active-jobs have
+# no data dependency on each other, but all three ran concurrently against
+# dataset_spans on the same small Postgres instance and that concurrent load
+# caused a server-side OOM (linkup-active-jobs failing on 2026-08-19), so the
+# dag below now chains them to run one after another instead. company-mappings
+# is commented out of the dag below (it needs ciq data we don't have) though
+# its template remains. Note the company mappings/metadata jobs ran daily as
+# cronjobs; here they run twice weekly (Sun/Wed).
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+# Jobs: company-mappings, company-metadata, soc-counts, active-jobs.
+#
+# argo submit --from cronworkflow/linkup -n main --entrypoint soc-counts -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: linkup
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 0 * * 0,3"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    imagePullSecrets:
+      - name: registry-credentials
+    volumes:
+      - name: pytrade-config
+        configMap:
+          name: pytrade-config
+    templates:
+      - name: main
+        dag:
+          tasks:
+# depends on ciq data, which we don't have
+#            - name: company-mappings
+#              template: company-mappings
+            - name: company-metadata
+              template: company-metadata
+            - name: soc-counts
+              template: soc-counts
+              dependencies: [company-metadata]
+            - name: active-jobs
+              template: active-jobs
+              dependencies: [soc-counts]
+      - name: company-mappings
+        metadata:
+          labels:
+            app: linkup-company-mappings
+            type: loader
+        activeDeadlineSeconds: 10800  # 3h
+        container:
+          image: "<% loaders_image %>"
+          imagePullPolicy: Always
+          workingDir: /usr/local/app/loaders/loaders/ad_hoc/linkup/company/mappings
+          command: ["bash", "-c"]
+          # skip-mapped so stocks whose mappings we've modified manually aren't
+          # overridden by this script
+          args:
+            - python main.py --skip-mapped
+          env:
+            - name: PYTRADE_PROFILE
+              value: main
+            - name: PYTRADE_CONFIG_PATH
+              value: /etc/pytrade/config.yml
+            - name: PYTRADE_POSTGRES_APPLICATION_NAME
+              value: linkup-company-mappings-loader
+          resources:
+            requests:
+              cpu: "1"
+              memory: 3Gi
+            limits:
+              memory: 3Gi
+          volumeMounts:
+            - name: pytrade-config
+              mountPath: /etc/pytrade
+              readOnly: true
+
+      - name: company-metadata
+        metadata:
+          labels:
+            app: linkup-company-metadata
+            type: loader
+        activeDeadlineSeconds: 10800  # 3h
+        container:
+          image: "<% loaders_image %>"
+          imagePullPolicy: Always
+          workingDir: /usr/local/app/loaders/loaders/ad_hoc/linkup/company/metadata
+          command: ["bash", "-c"]
+          args:
+            - python main.py
+          env:
+            - name: PYTRADE_PROFILE
+              value: main
+            - name: PYTRADE_CONFIG_PATH
+              value: /etc/pytrade/config.yml
+            - name: PYTRADE_POSTGRES_APPLICATION_NAME
+              value: linkup-company-metadata-loader
+          resources:
+            requests:
+              cpu: "1"
+              memory: 3Gi
+            limits:
+              memory: 3Gi
+          volumeMounts:
+            - name: pytrade-config
+              mountPath: /etc/pytrade
+              readOnly: true
+
+      - name: soc-counts
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "linkup/soc"}
+                  - {name: start-time, value: "2017-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "7D"}
+                  - {name: buffer-period, value: "6H"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      snowflake_database=<% snowflake_database %>
+                      snowflake_schema=LINKUP
+                      batch_size=100
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "10800"}  # 3h
+
+      - name: active-jobs
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "linkup"}
+                  - {name: start-time, value: "2000-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "7D"}
+                  - {name: buffer-period, value: "6H"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      snowflake_user=<% snowflake_user %>
+                      snowflake_password=<% snowflake_password %>
+                      snowflake_account=<% snowflake_account %>
+                      snowflake_warehouse=<% snowflake_warehouse %>
+                      snowflake_database=<% snowflake_database %>
+                      snowflake_schema=<% snowflake_schema %>
+                  - {name: cpu-request, value: "100m"}
+                  - {name: memory-request, value: "1Gi"}
+                  - {name: memory-limit, value: "2Gi"}
+                  - {name: active-deadline-seconds, value: "10800"}  # 3h
+

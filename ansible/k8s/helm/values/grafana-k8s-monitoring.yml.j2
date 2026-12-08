@@ -1,0 +1,141 @@
+applicationObservability:
+  collector: alloy-receiver
+  enabled: false
+  receivers:
+    otlp:
+      grpc:
+        enabled: true
+        port: 4317
+      http:
+        enabled: true
+        port: 4318
+    zipkin:
+      enabled: true
+      port: 9411
+autoInstrumentation:
+  beyla:
+    deliverTracesToApplicationObservability: false
+  collector: alloy-metrics
+  enabled: false
+cluster:
+  name: main
+clusterEvents:
+  collector: alloy-singleton
+  enabled: true
+clusterMetrics:
+  collector: alloy-metrics
+  enabled: true
+collectorCommon:
+  alloy:
+    remoteConfig:
+      auth:
+        password: glc_eyJvIjoiMTg1ODgzNSIsIm4iOiJzdGFjay0xNzQwMzg3LWludGVncmF0aW9uLWRlZmF1bHQtZGVmYXVsdCIsImsiOiJ2QjMwTUMyNFhjNHg1RDk0TjJ0cnkzclYiLCJtIjp7InIiOiJwcm9kLWdiLXNvdXRoLTEifX0=
+        type: basic
+        username: "1740387"
+      enabled: true
+      url: https://fleet-management-prod-023.grafana.net
+collectors:
+  alloy-logs:
+    presets:
+    - filesystem-log-reader
+    - daemonset
+  alloy-metrics:
+    presets:
+    - clustered
+    - statefulset
+  alloy-profiles:
+    presets:
+    - privileged
+    - daemonset
+  alloy-receiver:
+    presets:
+    - deployment
+  alloy-singleton:
+    presets:
+    - singleton
+costMetrics:
+  collector: alloy-metrics
+  enabled: true
+destinations:
+  gc-otlp-endpoint:
+    auth:
+      password: glc_eyJvIjoiMTg1ODgzNSIsIm4iOiJzdGFjay0xNzQwMzg3LWludGVncmF0aW9uLWRlZmF1bHQtZGVmYXVsdCIsImsiOiJ2QjMwTUMyNFhjNHg1RDk0TjJ0cnkzclYiLCJtIjp7InIiOiJwcm9kLWdiLXNvdXRoLTEifX0=
+      type: basic
+      username: "1740387"
+    logs:
+      enabled: true
+    metrics:
+      enabled: true
+    protocol: http
+    traces:
+      enabled: true
+    type: otlp
+    url: https://otlp-gateway-prod-gb-south-1.grafana.net./otlp
+  grafana-cloud-logs:
+    auth:
+      password: glc_eyJvIjoiMTg1ODgzNSIsIm4iOiJzdGFjay0xNzQwMzg3LWludGVncmF0aW9uLWRlZmF1bHQtZGVmYXVsdCIsImsiOiJ2QjMwTUMyNFhjNHg1RDk0TjJ0cnkzclYiLCJtIjp7InIiOiJwcm9kLWdiLXNvdXRoLTEifX0=
+      type: basic
+      username: "1698174"
+    type: loki
+    url: https://logs-prod-035.grafana.net./loki/api/v1/push
+  grafana-cloud-metrics:
+    auth:
+      password: glc_eyJvIjoiMTg1ODgzNSIsIm4iOiJzdGFjay0xNzQwMzg3LWludGVncmF0aW9uLWRlZmF1bHQtZGVmYXVsdCIsImsiOiJ2QjMwTUMyNFhjNHg1RDk0TjJ0cnkzclYiLCJtIjp7InIiOiJwcm9kLWdiLXNvdXRoLTEifX0=
+      type: basic
+      username: "3404998"
+    type: prometheus
+    url: https://prometheus-prod-55-prod-gb-south-1.grafana.net./api/prom/push
+  grafana-cloud-profiles:
+    auth:
+      password: glc_eyJvIjoiMTg1ODgzNSIsIm4iOiJzdGFjay0xNzQwMzg3LWludGVncmF0aW9uLWRlZmF1bHQtZGVmYXVsdCIsImsiOiJ2QjMwTUMyNFhjNHg1RDk0TjJ0cnkzclYiLCJtIjp7InIiOiJwcm9kLWdiLXNvdXRoLTEifX0=
+      type: basic
+      username: "1740387"
+    type: pyroscope
+    url: https://profiles-prod-023.grafana.net.:443
+hostMetrics:
+  collector: alloy-metrics
+  enabled: true
+  energyMetrics:
+    enabled: false
+  linuxHosts:
+    enabled: true
+  windowsHosts:
+    enabled: false
+podLogsViaLoki:
+  collector: alloy-logs
+  enabled: true
+  onlyGatherNewLogLines: false
+  labels:
+    app_kubernetes_io_name: app.kubernetes.io/name   # keep the default
+    app: app
+    type: type
+  extraLogProcessingStages: |-
+    stage.multiline {
+      firstline     = `^(\[\d{4}-\d{2}-\d{2}|time=\d{4}|Traceback \(most recent call last\):)`
+      max_wait_time = "5s"
+      max_lines     = 1000
+    }
+profiling:
+  collector: alloy-profiles
+  ebpf:
+    enabled: true
+  enabled: true
+telemetryServices:
+  kepler:
+    deploy: true
+  kube-state-metrics:
+    deploy: true
+  node-exporter:
+    deploy: true
+  opencost:
+    deploy: true
+    metricsSource: grafana-cloud-metrics
+    opencost:
+      exporter:
+        defaultClusterId: main
+      prometheus:
+        existingSecretName: grafana-cloud-metrics-grafana-k8s-monitoring
+        external:
+          url: https://prometheus-prod-55-prod-gb-south-1.grafana.net./api/prom
+  windows-exporter:
+    deploy: false

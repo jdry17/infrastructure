@@ -1,0 +1,13 @@
+# shared by every play in this directory
+pg_login:
+  login_host: "{{ postgres_host }}"
+  login_port: "{{ postgres_port }}"
+  login_user: "{{ postgres_user }}"
+  login_password: "{{ postgres_password }}"
+  login_db: "{{ postgres_database }}"
+
+write:
+  - SELECT
+  - INSERT
+  - UPDATE
+  - DELETE

@@ -1,0 +1,217 @@
+# Website Server Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: website-server
+  namespace: {{ k8s_namespace }}
+  labels:
+    app: website-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: website-server
+  template:
+    metadata:
+      labels:
+        app: website-server
+    spec:
+      imagePullSecrets:
+        - name: registry-credentials
+      containers:
+        - name: website-server
+          image: {{ website_server_image }}
+          ports:
+            - containerPort: 8000
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: PORT
+              value: "8000"
+            - name: POSTGRES_HOST
+              value: "{{ postgres_host }}"
+            - name: POSTGRES_PORT
+              value: "{{ postgres_port }}"
+            - name: POSTGRES_USER
+              value: "{{ postgres_user }}"
+            - name: POSTGRES_PASSWORD
+              value: "{{ postgres_password }}"
+            - name: POSTGRES_DATABASE
+              value: "{{ postgres_database }}"
+            - name: SECRET
+              value: "{{ website_session_secret }}"
+            - name: GOOGLE_CLIENT_ID
+              value: "{{ google_client_id }}"
+            - name: GOOGLE_CLIENT_SECRET
+              value: "{{ google_client_secret }}"
+            - name: GOOGLE_CALLBACK_URL
+              value: "/auth/google/callback"
+            - name: CLOUDFLARE_TURNSTILE_SECRET
+              value: "{{ cloudflare_turnstile_secret }}"
+            - name: ARCTIC_SERVER
+              value: "{{ arctic_server }}"
+            - name: OPENFIGI_API_KEY
+              value: "{{ openfigi_api_key }}"
+            - name: PERMID_ACCESS_TOKEN
+              value: "{{ permid_access_token }}"
+# TODO: rename below to GOOGLE_CLOUD_API_KEY
+            - name: YOUTUBE_API_KEY
+              value: "{{ google_cloud_api_key }}"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 500Mi
+            limits:
+              memory: 1Gi
+
+---
+
+# Website Server Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: website-server-service
+  namespace: {{ k8s_namespace }}
+  labels:
+    app: website-server
+spec:
+  selector:
+    app: website-server
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: ClusterIP
+
+---
+
+# Website Client Nginx ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: website-client-nginx-config
+  namespace: {{ k8s_namespace }}
+data:
+  default.conf: |
+    server {
+        listen 80;
+        server_name localhost;
+        root /usr/share/nginx/html;
+        index index.html;
+
+        # Gzip compression
+        gzip on;
+        gzip_vary on;
+        gzip_min_length 1024;
+        gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml;
+
+        # Cache static assets
+        location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff|woff2|ttf|eot)$ {
+            expires 1y;
+            add_header Cache-Control "public, immutable";
+        }
+
+        # Proxy API requests to server
+        location /api/ {
+            proxy_pass http://website-server-service:8000;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        # SPA fallback - route all requests to index.html
+        location / {
+            try_files $uri $uri/ /index.html;
+        }
+    }
+
+---
+
+# Website Client Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: website-client
+  namespace: {{ k8s_namespace }}
+  labels:
+    app: website-client
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: website-client
+  template:
+    metadata:
+      labels:
+        app: website-client
+    spec:
+      imagePullSecrets:
+        - name: registry-credentials
+      containers:
+        - name: website-client
+          image: {{ website_client_image }}
+          ports:
+            - containerPort: 80
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/conf.d
+          resources:
+            requests:
+              cpu: 200m
+              memory: 200Mi
+            limits:
+              memory: 350Mi
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: website-client-nginx-config
+
+---
+
+# Website Client Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: website-client-service
+  namespace: {{ k8s_namespace }}
+  labels:
+    app: website-client
+spec:
+  selector:
+    app: website-client
+  ports:
+    - port: 80
+      targetPort: 80
+  type: ClusterIP
+
+---
+# this defines the rules when someone goes to orthogonalresearch.com in browser
+# Ingress for orthogonalresearch.com
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: website-ingress
+  namespace: {{ k8s_namespace }}
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+spec:
+  rules:
+    - host: orthogonalresearch.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: website-server-service
+                port:
+                  number: 8000
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: website-client-service
+                port:
+                  number: 80

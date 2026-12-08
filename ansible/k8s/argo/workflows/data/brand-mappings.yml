@@ -1,0 +1,95 @@
+# brand/mappings loader: Claude researches each BRAND topic with the web search
+# tool, one request per topic, and returns the accounts, listings and pages it found
+# as URLs. The identifiers are read back out of those URLs by the loader, and a
+# youtube or tiktok name is resolved into the id it stands for before being written.
+#
+# Runs after stock/brands, which creates the topics this keys off and owns their
+# DOMAIN rows -- the domain is what tells an official account from a fan one, so a
+# topic without one is worth researching only once stock/brands has been.
+#
+# Manual only - there is nothing to poll for, since a brand's accounts change on the
+# timescale of a rebrand rather than days, and every run spends real API credit.
+# Submit from the argo UI, filling in the parameters first.
+#
+# There are ~11.7k keys, so restrict the run with labels: each key is labelled with
+# the stock, industry and country of every company that has ever owned the brand,
+# and with whether any of them still trades. Left empty, every key loads.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: brand-mappings
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: start-time, value: "1900-01-01"}
+      - {name: end-time, value: "2100-01-01"}
+      - {name: keys, value: ""}
+      - {name: labels, value: ""}
+      - {name: reload, value: "false", enum: ["false", "true"]}
+      - {name: update-keys, value: "true", enum: ["true", "false"]}
+      - {name: fail-under, value: ""}
+      - {name: model, value: ""}
+      - {name: effort, value: ""}
+      - {name: max-searches, value: ""}
+      - {name: max-fetches, value: ""}
+      - {name: max-content-tokens, value: ""}
+      - {name: max-continuations, value: ""}
+      - {name: max-tokens, value: ""}
+      - {name: max-countries, value: ""}
+      - {name: poll-interval, value: ""}
+      - {name: batch-size, value: ""}
+      - {name: batch-ids, value: ""}
+      - {name: cpu-request, value: "250m"}
+      - {name: memory-request, value: "1Gi"}
+      - {name: memory-limit, value: "2Gi"}
+      - {name: cpu-limit, value: "1"}
+  templates:
+      - name: main
+        dag:
+          tasks:
+            - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "brand/mappings"}
+                  - {name: start-time, value: "{{workflow.parameters.start-time}}"}
+                  - {name: end-time, value: "{{workflow.parameters.end-time}}"}
+                  - {name: keys, value: "{{workflow.parameters.keys}}"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: update-keys, value: "{{workflow.parameters.update-keys}}"}
+                  - {name: reload, value: "{{workflow.parameters.reload}}"}
+                  - {name: fail-under, value: "{{workflow.parameters.fail-under}}"}
+                  # an entry whose value is empty is dropped by the base, so each of these
+                  # falls back to the loader's own default when left unset
+                  - name: variables
+                    value: |-
+                      anthropic_api_key=<% anthropic_api_key %>
+                      youtube_api_key=<% google_cloud_api_key %>
+                      model={{workflow.parameters.model}}
+                      effort={{workflow.parameters.effort}}
+                      max_searches={{workflow.parameters.max-searches}}
+                      max_fetches={{workflow.parameters.max-fetches}}
+                      max_content_tokens={{workflow.parameters.max-content-tokens}}
+                      max_continuations={{workflow.parameters.max-continuations}}
+                      max_tokens={{workflow.parameters.max-tokens}}
+                      max_countries={{workflow.parameters.max-countries}}
+                      poll_interval={{workflow.parameters.poll-interval}}
+                      batch_size={{workflow.parameters.batch-size}}
+                      batch_ids={{workflow.parameters.batch-ids}}
+                  - {name: cpu-request, value: "{{workflow.parameters.cpu-request}}"}
+                  - {name: memory-request, value: "{{workflow.parameters.memory-request}}"}
+                  - {name: memory-limit, value: "{{workflow.parameters.memory-limit}}"}
+                  - {name: cpu-limit, value: "{{workflow.parameters.cpu-limit}}"}
+                  - {name: active-deadline-seconds, value: "172800"}  # 48h

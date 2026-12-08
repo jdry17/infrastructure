@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gost
+  namespace: {{ k8s_namespace }}
+  labels:
+    app: gost
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gost
+  template:
+    metadata:
+      labels:
+        app: gost
+    spec:
+      containers:
+      - name: gost
+        image: gogost/gost
+        ports:
+         - containerPort: 11080
+        args: ["-L", "socks5://:11080", "-F", "{{ socks5_proxy }}"]
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            memory: 250Mi
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: gost-service
+  namespace: main
+  labels:
+    app: gost
+spec:
+  selector:
+    app: gost
+  ports:
+    - port: 11080
+      targetPort: 11080
+  type: ClusterIP

@@ -1,0 +1,296 @@
+# CIQ dataset loaders, migrated from the helm loader cronjobs. Three
+# CronWorkflows:
+#
+#   ciq             daily: prices, splits, market-cap and exchange-rate, all run
+#                   immediately.
+#   ciq-financials  daily: financial statements (ciq/financials/*, see
+#                   datasets/loaders/ciq/financials/README.md) -- instances,
+#                   with collections chained after it. Kept apart from ciq so
+#                   either can be re-run or suspended without the other.
+#   ciq-stocks      weekly, on Sunday: which stocks are covered (ciq/stocks,
+#                   into stocks_v2) and their Bloomberg identifiers and ISINs
+#                   (ciq/mappings, into mappings), so a new stock is in place
+#                   for Monday's global workflow -- membership and identifiers
+#                   change on the timescale of listings, not days. mappings
+#                   waits on stocks, since its keys are the stocks it writes.
+#                   Neither dataset is time-shaped, so both run over the
+#                   sentinel span and reload: after the first run the span is
+#                   already covered and nothing would otherwise load.
+#
+# Tasks queue on their resource requests if the node lacks capacity (jobs used
+# to be staggered by schedule to avoid concurrent memory errors - requests/
+# limits are now the mechanism for that, so tune them per task as usage
+# dictates).
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+# Jobs: ciq: prices, splits, market-cap, exchange-rate.
+#       ciq-financials: instances, collections.
+#       ciq-stocks: stocks, mappings.
+#
+# argo submit --from cronworkflow/ciq -n main --entrypoint prices -p labels=topic_id=23
+# argo submit --from cronworkflow/ciq-financials -n main --entrypoint collections
+# argo submit --from cronworkflow/ciq-stocks -n main --entrypoint mappings
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ciq
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "10 1 * * *"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: prices, template: prices}
+            - {name: splits, template: splits}
+            - {name: market-cap, template: market-cap}
+            - {name: exchange-rate, template: exchange-rate}
+
+      - name: prices
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "ciq/prices"}
+                  - {name: start-time, value: "2000-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "3D"}
+                  - {name: span-size, value: "1000D"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "batch_size=1000"}
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "10800"}  # 3h
+
+      - name: splits
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "ciq/splits"}
+                  - {name: start-time, value: "2000-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "3D"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "batch_size=1000"}
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "10800"}  # 3h
+
+      # a hypertable with columnstore: the 3D settling period keeps the nightly
+      # re-write inside chunks the 30-day columnstore policy hasn't converted
+      # yet -- see infrastructure/alembic/ad_hoc/7_convert_ciq_market_cap_to_hypertable.md
+      - name: market-cap
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "ciq/market_cap"}
+                  - {name: start-time, value: "2000-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "3D"}
+                  - {name: span-size, value: "1000D"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "batch_size=1000"}
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "10800"}  # 3h
+
+      # every market snapshot, though only London Close goes back before 2016
+      - name: exchange-rate
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "ciq/exchange_rate"}
+                  - {name: start-time, value: "2000-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "3D"}
+                  - {name: span-size, value: "1000D"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "batch_size=1000"}
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "10800"}  # 3h
+
+---
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ciq-financials
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "10 1 * * *"
+  concurrencyPolicy: Forbid
+  suspend: true
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: instances, template: instances}
+            - {name: collections, template: collections, dependencies: [instances]}
+
+      - name: instances
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "ciq/financials/instances"}
+                  - {name: start-time, value: "2000-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "3D"}
+                  - {name: span-size, value: "1000D"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "batch_size=1000"}
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "10800"}  # 3h
+
+      # reload so every run re-scans the whole history for collections it doesn't
+      # have yet -- it skips the ones already loaded, so that's cheap
+      - name: collections
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "ciq/financials/collections"}
+                  - {name: start-time, value: "2000-01-01"}
+                  - {name: end-time, value: "2100-01-01"}
+                  - {name: update-keys, value: "true"}
+                  - {name: reload, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "batch_size=100"}
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "10800"}  # 3h
+
+---
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ciq-stocks
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 1 * * 0"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: stocks, template: stocks}
+            # TEMP (TECH-599): paused -- ciqTradingItemIdentifier isn't in our
+            # Snowflake share since the trial ended, so every batch fails
+            # - {name: mappings, template: mappings, dependencies: [stocks]}
+
+      # a key per country, so any failure means a country went unrefreshed
+      - name: stocks
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "ciq/stocks"}
+                  - {name: start-time, value: "1900-01-01"}
+                  - {name: end-time, value: "2100-01-01"}
+                  - {name: update-keys, value: "true"}
+                  - {name: reload, value: "true"}
+                  - {name: fail-under, value: "1"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "coverage=0.98"}
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "21600"}  # 6h
+
+      - name: mappings
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "ciq/mappings"}
+                  - {name: start-time, value: "1900-01-01"}
+                  - {name: end-time, value: "2100-01-01"}
+                  - {name: update-keys, value: "true"}
+                  - {name: reload, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "batch_size=1000"}
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "21600"}  # 6h

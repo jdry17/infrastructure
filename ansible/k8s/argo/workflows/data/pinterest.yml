@@ -1,0 +1,67 @@
+# pinterest/terms loader: picks each topic's Pinterest Trends terms from
+# Pinterest's autocomplete, with Gemini choosing which measure interest in the
+# brand, writing PINTEREST_TERM mappings.
+#
+# Manual only - topics and their keywords change rarely enough that this is run
+# once and again by hand when needed, so it is a template to submit rather than
+# a cron:
+#
+#   argo submit --from workflowtemplate/pinterest-terms -n main
+#
+# Not time series, so it runs over sentinel times. Searches go through the
+# rotating residential proxy, since Pinterest rate limits a single IP. keys
+# restricts the run to some topic ids, pipe-separated, which is how a run is
+# split across concurrent workflows:
+#
+#   argo submit --from workflowtemplate/pinterest-terms -n main -p keys="1|2|3"
+#
+# update-keys is off by default so that concurrent runs don't all rewrite the
+# keys at once; turn it on for a single run when topics have been added.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: pinterest-terms
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: keys, value: ""}
+      - {name: reload, value: "false"}
+      - {name: update-keys, value: "false"}
+      - {name: max-workers, value: "10"}
+      - {name: batch-size, value: "500"}
+  templates:
+    - name: main
+      steps:
+        - - name: load
+            templateRef: {name: azalea, template: main}
+            arguments:
+              parameters:
+                - {name: dataset, value: "pinterest/terms"}
+                - {name: start-time, value: "1900-01-01"}
+                - {name: end-time, value: "2100-01-01"}
+                - {name: reload, value: "{{workflow.parameters.reload}}"}
+                - {name: update-keys, value: "{{workflow.parameters.update-keys}}"}
+                - {name: keys, value: "{{workflow.parameters.keys}}"}
+                - name: variables
+                  value: |-
+                    google_api_key=<% gemini_api_key %>
+                    max_workers={{workflow.parameters.max-workers}}
+                    batch_size={{workflow.parameters.batch-size}}
+                    http_proxy=<% socks5_uk_rotating_res_proxy %>
+                    https_proxy=<% socks5_uk_rotating_res_proxy %>
+                - {name: cpu-request, value: "250m"}
+                - {name: memory-request, value: "500Mi"}
+                - {name: memory-limit, value: "1Gi"}
+                - {name: active-deadline-seconds, value: "21600"}  # 6h

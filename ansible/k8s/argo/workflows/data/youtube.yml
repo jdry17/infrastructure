@@ -1,0 +1,61 @@
+# YouTube stats loader, migrated from the helm loader cronjob.
+# Named after the data source so related jobs can join this workflow later.
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+#
+# argo submit --from cronworkflow/youtube -n main --entrypoint stats -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: youtube
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 5 * * *"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: stats, template: stats}
+
+      - name: stats
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "youtube/stats"}
+                  - {name: start-time, value: "now-1s"}
+                  - {name: end-time, value: "now"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      api_key=<% google_cloud_api_key %>
+                      batch_size=1000
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "3600"}  # 1h

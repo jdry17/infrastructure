@@ -1,0 +1,196 @@
+# Standalone runner for the North America universe graph (graph run +
+# stock_screen refresh). Factored out of north-america.yml so it can be
+# submitted directly (argo submit --from workflowtemplate/universe-graph-north-america)
+# as well as templateRef'd from the north-america cron workflow.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: universe-graph-north-america
+  namespace: <% k8s_namespace %>
+  labels:
+    group: core
+spec:
+  workflowMetadata:
+    labels:
+      group: core
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      # comma-separated, e.g. "postgres/a,postgres/b". Override for an ad hoc
+      # run with `argo submit --from workflowtemplate/universe-graph-north-america -p nodes=postgres/foo`.
+      # only compute postgres nodes so intermediate nodes aren't stored in memory
+      - name: nodes
+        value: "postgres/*"
+      # need * below to exclude live portfolio as well
+      - name: excludes
+        value: ""
+      # "false" drops --resume, forcing a full recompute instead of using
+      # stored data. Override per ad hoc run with `-p resume=false`.
+      - name: resume
+        value: "true"
+        enum: ["true", "false"]
+      # bytes of node outputs to keep in memory (--mem-limit); once over it,
+      # written outputs are evicted and reloaded from arctic when needed. Empty
+      # keeps them all until no longer needed. Override per ad hoc run with
+      # `-p mem-limit=6442450944`.
+      - name: mem-limit
+        value: ""
+  imagePullSecrets:
+    - name: registry-credentials
+  volumes:
+    - name: pytrade-config
+      configMap:
+        name: pytrade-config
+  templates:
+    - name: main
+      inputs:
+        parameters:
+          # defaulted so the template can be submitted directly, where there's
+          # no caller to supply an argument; a templateRef'd caller
+          # (north-america.yml) overrides these per call instead
+          - name: nodes
+            value: "{{workflow.parameters.nodes}}"
+          - name: excludes
+            value: "{{workflow.parameters.excludes}}"
+          - name: resume
+            value: "{{workflow.parameters.resume}}"
+          - name: mem-limit
+            value: "{{workflow.parameters.mem-limit}}"
+      dag:
+        tasks:
+          - name: graph
+            template: graph
+            arguments:
+              parameters:
+                - name: nodes
+                  value: "{{inputs.parameters.nodes}}"
+                - name: excludes
+                  value: "{{inputs.parameters.excludes}}"
+                - name: resume
+                  value: "{{inputs.parameters.resume}}"
+                - name: mem-limit
+                  value: "{{inputs.parameters.mem-limit}}"
+          # stock_screen pivots the signal_values this graph run just wrote
+          - name: refresh-stock-screen
+            template: refresh-stock-screen
+            dependencies:
+              - graph
+
+    - name: graph
+      inputs:
+        parameters:
+          - name: nodes
+          - name: excludes
+          - name: resume
+          - name: mem-limit
+      metadata:
+        labels:
+          app: north-america
+          type: graph
+      activeDeadlineSeconds: 7200  # 2h
+      container:
+        image: <% graph_image %>
+        imagePullPolicy: Always
+        command: ["bash", "-c"]
+        args:
+          # nodes/excludes are comma-separated; tr turns them into the
+          # newline-separated files --node-file/--exclude-file expect.
+          # RESUME_FLAG is set only when RESUME=true; "false" forces a full
+          # recompute instead of using stored data. MEM_LIMIT_FLAG is set only
+          # when MEM_LIMIT is non-empty.
+          # must specify UTC end time below past 9am market open to ensure
+          # LIVE_TIME gives today's trade time rather than yesterday's
+          - >-
+              echo "$NODES" | tr ',' '\n' > /tmp/nodes.txt;
+              echo "$EXCLUDES" | tr ',' '\n' > /tmp/excludes.txt;
+              RESUME_FLAG="";
+              if [ "$RESUME" = "true" ]; then RESUME_FLAG="--resume"; fi;
+              MEM_LIMIT_FLAG="";
+              if [ -n "$MEM_LIMIT" ]; then MEM_LIMIT_FLAG="--mem-limit $MEM_LIMIT"; fi;
+              START_TIME='2017-01-01'
+              LIVE_TIME=$(pt schedule 'NYSE' -t 09:30 --start-time 2017-01-01 --end-time $(date +"%Y-%m-%dT15:00:00") --start-index -1 --utc);
+              echo START_TIME=$START_TIME;
+              echo LIVE_TIME=$LIVE_TIME;
+              universe_graph
+              $RESUME_FLAG
+              $MEM_LIMIT_FLAG
+              --write
+              --start-time $START_TIME
+              --end-time $LIVE_TIME
+              --node-file /tmp/nodes.txt
+              --exclude-file /tmp/excludes.txt
+              --snap $LIVE_TIME
+              --universe NORTH_AMERICA;
+        env:
+          - name: NODES
+            value: "{{inputs.parameters.nodes}}"
+          - name: EXCLUDES
+            value: "{{inputs.parameters.excludes}}"
+          - name: RESUME
+            value: "{{inputs.parameters.resume}}"
+          - name: MEM_LIMIT
+            value: "{{inputs.parameters.mem-limit}}"
+          - name: PYTRADE_PROFILE
+            value: main
+          - name: PYTRADE_CONFIG_PATH
+            value: /etc/pytrade/config.yml
+          - name: PYTRADE_POSTGRES_APPLICATION_NAME
+            value: north-america-universe-graph
+          # suppress Pickling metadata arctic messages
+          - name: ARCTICDB_PickledMetadata_loglevel_str
+            value: DEBUG
+        # sized from observed peak 7.4Gi / 0.84 cores (2026-07 runs) - by far
+        # the largest pod in the cluster; the 9Gi limit is capped by node size
+        # rather than by headroom, so revisit if the node grows
+        resources:
+          requests:
+            cpu: "1"
+            memory: 8Gi
+          limits:
+            memory: 9Gi
+        volumeMounts:
+          - name: pytrade-config
+            mountPath: /etc/pytrade
+            readOnly: true
+
+    - name: refresh-stock-screen
+      metadata:
+        labels:
+          app: north-america-refresh-stock-screen
+          type: graph
+      activeDeadlineSeconds: 3600  # 1h
+      container:
+        image: "<% datasets_image %>"
+        imagePullPolicy: Always
+        command: ["python", "-c"]
+        args:
+          - |
+            import sqlalchemy as sa
+            from pytrade.data.postgres import sqlalchemy_engine
+            with sqlalchemy_engine().connect() as conn:
+                conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+                conn.execute(sa.text("REFRESH MATERIALIZED VIEW CONCURRENTLY stock_screen_v2"))
+            print("refreshed stock_screen_v2")
+        env:
+          - name: PYTRADE_PROFILE
+            value: main
+          - name: PYTRADE_CONFIG_PATH
+            value: /etc/pytrade/config.yml
+          - name: PYTRADE_POSTGRES_APPLICATION_NAME
+            value: north-america-refresh-stock-screen
+        # the refresh runs server-side in postgres; this pod just waits
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            memory: 250Mi
+        volumeMounts:
+          - name: pytrade-config
+            mountPath: /etc/pytrade
+            readOnly: true

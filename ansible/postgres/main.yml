@@ -1,0 +1,3 @@
+# group roles first, since svc_loader is granted one of them
+- import_playbook: roles/azalea.yml
+- import_playbook: roles/svc_loader.yml

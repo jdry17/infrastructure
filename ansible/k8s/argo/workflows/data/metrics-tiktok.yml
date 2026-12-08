@@ -1,0 +1,73 @@
+# TikTok metrics loader: turns the tiktok internal and social blade stats into daily
+# changes in the metrics layer (datasets/loaders/metrics/tiktok/stats.py).
+#
+# A full --reload every run rather than --settling-period. The last few months of a
+# key's changes can still move after they are first loaded, and a settling period
+# would freeze them:
+#   - social blade backfills a new key's whole history on its weekly scrape, often
+#     after this has already spanned the key over empty data
+#   - tiktok and youtube interpolate between the onsets of rounding steps, reading
+#     45D/120D past the span, so a dormant account's tail stays empty until its next
+#     step lands -- which then fills in months, not days
+#   - merge_sources cuts over to internal at its first reading in the window read, so
+#     only a full-history window matches what a full load produces
+# A full load of every key takes minutes, so there is nothing to save by windowing.
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+#
+# argo submit --from cronworkflow/metrics-tiktok -n main --entrypoint stats -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: metrics-tiktok
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    # after the tiktok stats scrape at 03:00
+    - "0 6 * * *"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: stats, template: stats}
+
+      - name: stats
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "metrics/tiktok/stats"}
+                  # matches the start of the spans the initial load wrote, so a
+                  # reload replaces everything that load did
+                  - {name: start-time, value: "2000-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: reload, value: "true"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "3Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "7200"}  # 2h

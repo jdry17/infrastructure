@@ -1,0 +1,108 @@
+# The login user the automated loaders connect as. Takes everything azalea from the
+# azalea role, and is granted the remaining schemas its loaders write to directly.
+#
+# TODO: the blanket write on public, ciq and linkup is more than this user should
+# have. It ought to be able to write azalea and nothing else, but the raw tables the
+# loaders fill are still scattered across those schemas, so it needs all three to do
+# its job. Once those tables are gathered somewhere of their own, narrow this to the
+# azalea role plus whatever handful of tables genuinely sit outside it.
+- name: Configure svc_loader user
+  hosts: localhost
+  gather_facts: no
+
+  vars_files:
+    - ../vars.yml
+
+  vars:
+    user: svc_loader
+    group_roles:
+      - azalea
+    schemas:
+      - public
+      - ciq
+      - linkup
+
+  module_defaults:
+    community.postgresql.postgresql_user: "{{ pg_login }}"
+    community.postgresql.postgresql_privs: "{{ pg_login }}"
+    community.postgresql.postgresql_membership: "{{ pg_login }}"
+
+  tasks:
+    # This user must not hold SUPERUSER or BYPASSRLS, or the row level security on
+    # stock_mappings_v2 stops applying to it, and it must own nothing, or it bypasses
+    # as an owner instead. Neither attribute is named below: both are off by default,
+    # and only a superuser may set them either way, so naming them fails from an
+    # admin connection. Check with \du if you need to be sure
+    - name: Create user
+      community.postgresql.postgresql_user:
+        name: "{{ user }}"
+        password: "{{ postgres_svc_loader_password }}"
+        role_attr_flags: LOGIN,NOCREATEDB,NOCREATEROLE,INHERIT
+      no_log: true
+
+    - name: Grant group roles
+      community.postgresql.postgresql_membership:
+        groups: "{{ item }}"
+        target_roles: "{{ user }}"
+        state: present
+      loop: "{{ group_roles }}"
+
+    - name: Grant connect on tsdb
+      community.postgresql.postgresql_privs:
+        type: database
+        # mustn't use postgres_database since that is tsdb_transaction
+        objs: "tsdb"
+        privs: CONNECT
+        roles: "{{ user }}"
+
+    - name: Grant usage on schemas
+      community.postgresql.postgresql_privs:
+        type: schema
+        objs: "{{ item }}"
+        privs: USAGE
+        roles: "{{ user }}"
+      loop: "{{ schemas }}"
+
+    - name: Grant write on existing tables
+      community.postgresql.postgresql_privs:
+        type: table
+        schema: "{{ item }}"
+        objs: ALL_IN_SCHEMA
+        privs: "{{ write | join(',') }}"
+        roles: "{{ user }}"
+      loop: "{{ schemas }}"
+
+    # without this an insert into any table with an autoincrement key fails
+    - name: Grant usage on existing sequences
+      community.postgresql.postgresql_privs:
+        type: sequence
+        schema: "{{ item }}"
+        objs: ALL_IN_SCHEMA
+        privs: USAGE,SELECT
+        roles: "{{ user }}"
+      loop: "{{ schemas }}"
+
+    # postgres scopes default privileges to a creating role -- there is no form that
+    # covers any creator. Targeting the admin this playbook connects as is enough
+    # while it owns every table in these schemas, which it does today. Anything
+    # created by another role is picked up by the grant on existing tables above,
+    # next run
+    - name: Grant write on tables created from now on
+      community.postgresql.postgresql_privs:
+        type: default_privs
+        schema: "{{ item }}"
+        objs: TABLES
+        privs: "{{ write | join(',') }}"
+        roles: "{{ user }}"
+        target_roles: "{{ postgres_user }}"
+      loop: "{{ schemas }}"
+
+    - name: Grant usage on sequences created from now on
+      community.postgresql.postgresql_privs:
+        type: default_privs
+        schema: "{{ item }}"
+        objs: SEQUENCES
+        privs: USAGE,SELECT
+        roles: "{{ user }}"
+        target_roles: "{{ postgres_user }}"
+      loop: "{{ schemas }}"

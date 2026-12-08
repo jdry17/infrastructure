@@ -1,0 +1,377 @@
+# Generic `ds load` runner: every option of the loader cli is an input, so a
+# dataset workflow is just a templateRef to this with its own defaults filled in,
+# and no manifest repeats the pod scaffolding (service account, pull secrets,
+# pytrade config volume, PYTRADE_* env) that all of them need.
+#
+# Replaces the old ad-hoc-load template, which did the same job for one-off runs:
+# submit this directly for that, e.g.
+#   argo submit --from workflowtemplate/azalea -n main \
+#     -p dataset=ciq/prices -p start-time=2020-01-01 -p end-time=now
+#
+# Three templates, differing only in what runs alongside the loader:
+#   main          no scratch volume -- what almost every loader wants
+#   main-scratch  an ephemeral PVC of scratch-size mounted at scratch-path, for a
+#                 loader that stages large files (reddit/pushshift)
+#   main-gost     a gost sidecar the loader can send traffic through, for one that
+#                 switches proxy upstream as it runs (glassdoor/reviews)
+#
+# Inputs default to literal values, never {{workflow.parameters...}}. That is what
+# lets a caller pass only what it overrides: a templateRef resolves
+# workflow.parameters against the *calling* workflow, so a workflow-parameter
+# default would force every caller to redeclare every name it never uses.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: azalea
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  imagePullSecrets:
+    - name: registry-credentials
+  # the ad-hoc submission surface, and only that: argo sends spec.arguments to the
+  # entrypoint template, so these bind to main's inputs by name when this template
+  # is submitted on its own. A templateRef'd caller passes those inputs directly
+  # and never reads these -- which is why the inputs themselves default to
+  # literals, not to workflow.parameters. Mirrors the input list below, so the argo
+  # ui offers every option and -p <name>=<value> is accepted for each
+  arguments:
+    parameters:
+      - name: dataset
+        value: ""
+      - name: start-time
+        value: ""
+      - name: end-time
+        value: ""
+      - name: keys
+        value: ""
+      - name: labels
+        value: ""
+      - name: variables
+        value: ""
+      - name: settling-period
+        value: ""
+      - name: buffer-period
+        value: ""
+      - name: span-size
+        value: ""
+      - name: fail-under
+        value: ""
+      - name: raise-if-error
+        value: ""
+      - name: allow-data-outside-span-period
+        value: ""
+      - name: reload
+        value: "false"
+        enum: ["false", "true"]
+      - name: update-keys
+        value: "false"
+        enum: ["false", "true"]
+      - name: allow-achronological
+        value: "false"
+        enum: ["false", "true"]
+      - name: profile-mem
+        value: "false"
+        enum: ["false", "true"]
+      - name: cpu-request
+        value: "1"
+      - name: memory-request
+        value: 3Gi
+      - name: memory-limit
+        value: 4Gi
+      - name: cpu-limit
+        value: "null"
+      - name: active-deadline-seconds
+        value: "86400"
+  templates:
+    - name: main
+      # declared per template, not on the workflow spec: a templateRef pulls in
+      # this template alone, so a spec-level volume would not reach a caller's
+      # pod -- it would fail with "volume 'pytrade-config' not found"
+      volumes: &volumes
+        - name: pytrade-config
+          configMap:
+            name: pytrade-config
+      metadata: &metadata
+        labels:
+          # derived from the dataset rather than passed in: lower cased, every
+          # run of non-alphanumerics collapsed to one hyphen, "-loader" appended
+          app: "{{=sprig.lower(sprig.replace('_', '-', sprig.replace('/', '-', inputs.parameters.dataset))) + '-loader'}}"
+          type: loader
+      inputs: &inputs
+        parameters:
+          # the dataset argument, e.g. reddit/mentions
+          - name: dataset
+            value: ""
+
+          # --- ds load options; empty means the flag is omitted --------------
+          # times are interpolated into the script rather than passed as env
+          # vars, unlike everything below: several callers pass
+          # $(date -u +'%Y-%m-%d'), which only expands if the shell sees it as
+          # part of its own source. They are double quoted there, so a value
+          # with a space ("now - 1d") still arrives as one argument
+          - name: start-time
+            value: ""
+          - name: end-time
+            value: ""
+          # repeatable options, as pipe-separated lists, e.g.
+          #   "batch_size=100|http_proxy=socks5h://gost-service.main:11080"
+          # A newline works as a separator too, so a manifest can use a yaml
+          # block scalar and put one item per line.
+          # Pipe and not comma or semicolon because a single value may contain
+          # either -- cisco's "suffixes=com,co.uk,io", reddit's
+          # "partition=(00,01,02)", and wikipedia's user agent, which has a
+          # semicolon inside its parentheses. Quote the value when submitting from
+          # a shell, since | is a shell metacharacter:
+          #   argo submit ... -p variables='a=1|b=2'
+          - name: keys
+            value: ""
+          - name: labels
+            value: ""
+          - name: variables
+            value: ""
+          - name: settling-period
+            value: ""
+          - name: buffer-period
+            value: ""
+          - name: span-size
+            value: ""
+          - name: fail-under
+            value: ""
+          # tri-state: empty omits the flag, otherwise passed as true/false
+          - name: raise-if-error
+            value: ""
+          - name: allow-data-outside-span-period
+            value: ""
+          # bare flags: emitted only when "true"
+          - name: reload
+            value: "false"
+            enum: ["false", "true"]
+          - name: update-keys
+            value: "false"
+            enum: ["false", "true"]
+          - name: allow-achronological
+            value: "false"
+            enum: ["false", "true"]
+          - name: profile-mem
+            value: "false"
+            enum: ["false", "true"]
+
+          # --- pod ----------------------------------------------------------
+          - name: cpu-request
+            value: "1"
+          - name: memory-request
+            value: 3Gi
+          - name: memory-limit
+            value: 3Gi
+          # "null" means no cpu limit, which is what almost every loader wants: a
+          # bursty one can then soak up idle cores while its request still reserves
+          # its share under contention. It is spliced in unquoted, so the patch
+          # reads "cpu: null" -- a strategic merge patch treats a null value as
+          # "delete this key", and the key isn't there to begin with, so the limit
+          # simply never appears. Set it ("1", "500m") to cap cpu instead
+          - name: cpu-limit
+            value: "null"
+          - name: active-deadline-seconds
+            value: "86400"
+          # main-scratch only; ignored by main
+          - name: scratch-size
+            value: 1Ti
+          - name: scratch-path
+            value: /data
+      activeDeadlineSeconds: &deadline "{{inputs.parameters.active-deadline-seconds}}"
+      # resources have to be set here rather than under container.resources: the crd
+      # schema validates those fields against the k8s quantity regex, which a
+      # {{...}} placeholder fails, so the manifest is rejected at apply time.
+      # podSpecPatch is a plain string, merged into the pod spec once the parameters
+      # have been substituted. "main" is argo's name for the container below
+      podSpecPatch: &patch |
+        imagePullSecrets:
+          - name: registry-credentials
+        containers:
+          - name: main
+            resources:
+              requests:
+                cpu: "{{inputs.parameters.cpu-request}}"
+                memory: "{{inputs.parameters.memory-request}}"
+              limits:
+                cpu: {{inputs.parameters.cpu-limit}}
+                memory: "{{inputs.parameters.memory-limit}}"
+      container: &container
+        image: "<% datasets_image %>"
+        imagePullPolicy: Always
+        command: ["/bin/sh", "-c"]
+        # the repeatable options arrive as env vars rather than being interpolated
+        # into the script, so values containing spaces or quotes (proxies, api keys,
+        # user agents) survive intact; the argument list is built up in "$@" for the
+        # same reason -- splitting the lists needs IFS, not word splitting, or a
+        # value with a space in it would become two args
+        args:
+          - |
+            set -eu
+            set -- "$DATASET"
+
+            for spec in "key=$KEYS" "label=$LABELS" "variable=$VARIABLES"; do
+              flag=${spec%%=*}
+              list=${spec#*=}
+              [ -n "$list" ] || continue
+              # a newline separates too, so a manifest can put one item per line
+              # in a yaml block scalar while a hand-typed value stays on one line
+              list=$(printf '%s' "$list" | tr '\n' '|')
+              old_ifs=$IFS
+              IFS='|'
+              for item in $list; do
+                # an item with nothing after the "=" is an option the caller left
+                # unset, e.g. "model=" when no model was chosen -- dropped so the
+                # loader's own default applies, rather than passed as an empty value
+                case $item in ''|*=) continue;; esac
+                set -- "$@" "--$flag" "$item"
+              done
+              IFS=$old_ifs
+            done
+
+            # quoted so a command substitution expands and a space survives
+            START_TIME="{{inputs.parameters.start-time}}"
+            END_TIME="{{inputs.parameters.end-time}}"
+            if [ -n "$START_TIME" ]; then set -- "$@" --start-time "$START_TIME"; fi
+            if [ -n "$END_TIME" ]; then set -- "$@" --end-time "$END_TIME"; fi
+
+            if [ -n "$SETTLING_PERIOD" ]; then set -- "$@" --settling-period "$SETTLING_PERIOD"; fi
+            if [ -n "$BUFFER_PERIOD" ]; then set -- "$@" --buffer-period "$BUFFER_PERIOD"; fi
+            if [ -n "$SPAN_SIZE" ]; then set -- "$@" --span-size "$SPAN_SIZE"; fi
+            if [ -n "$FAIL_UNDER" ]; then set -- "$@" --fail-under "$FAIL_UNDER"; fi
+            if [ -n "$RAISE_IF_ERROR" ]; then set -- "$@" --raise-if-error "$RAISE_IF_ERROR"; fi
+            if [ -n "$ALLOW_DATA_OUTSIDE_SPAN_PERIOD" ]; then
+              set -- "$@" --allow-data-outside-span-period "$ALLOW_DATA_OUTSIDE_SPAN_PERIOD"
+            fi
+
+            if [ "$RELOAD" = "true" ]; then set -- "$@" --reload; fi
+            if [ "$UPDATE_KEYS" = "true" ]; then set -- "$@" --update-keys; fi
+            if [ "$ALLOW_ACHRONOLOGICAL" = "true" ]; then set -- "$@" --allow-achronological; fi
+            if [ "$PROFILE_MEM" = "true" ]; then set -- "$@" --profile-mem; fi
+
+            # so concurrent loaders can be told apart in pg_stat_activity: the
+            # dataset lower cased, each run of non-alphanumerics collapsed to one
+            # hyphen, "-loader" appended -- matching the pod's own app label
+            NAME=$(printf '%s' "$DATASET" | tr -c 'a-zA-Z0-9' '-' | tr 'A-Z' 'a-z' \
+                   | sed 's/--*/-/g; s/^-//; s/-$//')
+            export PYTRADE_POSTGRES_APPLICATION_NAME="$NAME-loader"
+
+            echo "ds load $*"
+            exec ds load "$@"
+        env:
+          - name: DATASET
+            value: "{{inputs.parameters.dataset}}"
+          - name: KEYS
+            value: "{{inputs.parameters.keys}}"
+          - name: LABELS
+            value: "{{inputs.parameters.labels}}"
+          - name: VARIABLES
+            value: "{{inputs.parameters.variables}}"
+          - name: SETTLING_PERIOD
+            value: "{{inputs.parameters.settling-period}}"
+          - name: BUFFER_PERIOD
+            value: "{{inputs.parameters.buffer-period}}"
+          - name: SPAN_SIZE
+            value: "{{inputs.parameters.span-size}}"
+          - name: FAIL_UNDER
+            value: "{{inputs.parameters.fail-under}}"
+          - name: RAISE_IF_ERROR
+            value: "{{inputs.parameters.raise-if-error}}"
+          - name: ALLOW_DATA_OUTSIDE_SPAN_PERIOD
+            value: "{{inputs.parameters.allow-data-outside-span-period}}"
+          - name: RELOAD
+            value: "{{inputs.parameters.reload}}"
+          - name: UPDATE_KEYS
+            value: "{{inputs.parameters.update-keys}}"
+          - name: ALLOW_ACHRONOLOGICAL
+            value: "{{inputs.parameters.allow-achronological}}"
+          - name: PROFILE_MEM
+            value: "{{inputs.parameters.profile-mem}}"
+          - name: PYTRADE_PROFILE
+            value: main
+          - name: PYTRADE_CONFIG_PATH
+            value: /etc/pytrade/config.yml
+        volumeMounts:
+          - name: pytrade-config
+            mountPath: /etc/pytrade
+
+    # identical to main but for the scratch disk. The volume is declared in the
+    # patch rather than under template.volumes because its size is a parameter,
+    # and the crd validates a storage quantity the same way it validates cpu and
+    # memory. An ephemeral claim rather than the workflow's volumeClaimTemplates,
+    # which a templateRef cannot reach: it is a workflow-spec field, so using it
+    # would put the claim back in every caller
+    - name: main-scratch
+      volumes: *volumes
+      metadata: *metadata
+      inputs: *inputs
+      activeDeadlineSeconds: *deadline
+      podSpecPatch: |
+        imagePullSecrets:
+          - name: registry-credentials
+        volumes:
+          - name: scratch
+            ephemeral:
+              volumeClaimTemplate:
+                spec:
+                  accessModes: ["ReadWriteOnce"]
+                  resources:
+                    requests:
+                      storage: "{{inputs.parameters.scratch-size}}"
+        containers:
+          - name: main
+            resources:
+              requests:
+                cpu: "{{inputs.parameters.cpu-request}}"
+                memory: "{{inputs.parameters.memory-request}}"
+              limits:
+                cpu: {{inputs.parameters.cpu-limit}}
+                memory: "{{inputs.parameters.memory-limit}}"
+            volumeMounts:
+              - name: pytrade-config
+                mountPath: /etc/pytrade
+              - name: scratch
+                mountPath: "{{inputs.parameters.scratch-path}}"
+      container: *container
+
+    # main with a gost sidecar: a local proxy, with no password, on 127.0.0.1:18080,
+    # whose upstream the loader sets through gost's API on 127.0.0.1:18081
+    # (pytrade.net.gost.update_chain) -- for a loader that needs a browser behind
+    # a proxy that wants a password, which Chrome can't use without seleniumbase
+    # stalling its requests, and that moves to a new upstream as it goes.
+    #
+    # Both listen on localhost only: a sidecar shares the loader's network
+    # namespace, so it reaches them there, and nothing outside the pod can. The
+    # upstream starts as a dead end, so nothing goes out until the loader has set a
+    # real one -- no credentials here, they stay with the loader's variables
+    - name: main-gost
+      volumes: *volumes
+      metadata: *metadata
+      inputs: *inputs
+      activeDeadlineSeconds: *deadline
+      podSpecPatch: *patch
+      container: *container
+      sidecars:
+        - name: gost
+          image: gogost/gost:3.3.0
+          # stated rather than left to the image's entrypoint, which the emissary
+          # executor would otherwise have to read from the registry (see torrent.yml)
+          command: ["/bin/gost"]
+          args: ["-api", "127.0.0.1:18081", "-L", "http://127.0.0.1:18080",
+                 "-F", "http://127.0.0.1:1"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              memory: 128Mi

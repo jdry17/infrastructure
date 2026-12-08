@@ -1,0 +1,107 @@
+# glassdoor/reviews loader: every review of the Glassdoor employers stocks are
+# mapped to (see glassdoor-employers.yml), into azalea.glassdoor_reviews.
+#
+# A WorkflowTemplate holding the work, run weekly by the CronWorkflow below it.
+# Submit the template directly to run it ad hoc:
+#
+#   argo submit --from workflowtemplate/glassdoor-reviews -n main
+#   argo submit --from workflowtemplate/glassdoor-reviews -n main -p keys='6756|7749'
+#
+# Runs on azalea's main-gost template: the loader opens Glassdoor in a browser
+# behind a sticky residential proxy, and moves to a new proxy session -- through
+# the gost sidecar -- whenever it's blocked. glassdoor_proxy_template is that proxy,
+# as user_country-GB_session-{session}_lifetime-1200:pass@resi.floxy.io:1337: no
+# scheme, and {session} left for the loader to fill in.
+#
+# Spans are a year at a time, so a backfill is written as it goes rather than all
+# at the end; an employer that keeps failing is left without a span and picked up
+# by the next run.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: glassdoor-reviews
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: keys, value: ""}
+      - {name: labels, value: ""}
+      - {name: start-time, value: "2000-01-01"}
+      - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+      - {name: span-size, value: "365D"}
+      # empty, so an ad hoc run loads only what's missing; the weekly run sets one
+      - {name: settling-period, value: ""}
+      - {name: driver-max-tries, value: "5"}
+      - {name: reviews-max-tries, value: "5"}
+      - {name: update-keys, value: "true", enum: ["true", "false"]}
+  templates:
+    - name: main
+      steps:
+        - - name: load
+            templateRef: {name: azalea, template: main-gost}
+            arguments:
+              parameters:
+                - {name: dataset, value: "glassdoor/reviews"}
+                - {name: start-time, value: "{{workflow.parameters.start-time}}"}
+                - {name: end-time, value: "{{workflow.parameters.end-time}}"}
+                - {name: span-size, value: "{{workflow.parameters.span-size}}"}
+                - {name: settling-period, value: "{{workflow.parameters.settling-period}}"}
+                - {name: update-keys, value: "{{workflow.parameters.update-keys}}"}
+                - {name: keys, value: "{{workflow.parameters.keys}}"}
+                - {name: labels, value: "{{workflow.parameters.labels}}"}
+                - name: variables
+                  value: |-
+                    proxy=<% glassdoor_proxy_template %>
+                    gost_url=http://127.0.0.1:18081
+                    gost_proxy=127.0.0.1:18080
+                    use_xvfb=true
+                    vnc_port=5900
+                    driver_max_tries={{workflow.parameters.driver-max-tries}}
+                    reviews_max_tries={{workflow.parameters.reviews-max-tries}}
+                - {name: cpu-request, value: "1"}
+                - {name: memory-request, value: "2Gi"}
+                - {name: memory-limit, value: "3Gi"}
+                - {name: active-deadline-seconds, value: "604800"}  # 7d
+
+---
+# The template above, weekly. A run loads each employer's reviews since its last,
+# and reloads the last 30 days besides: reviews can appear on Glassdoor some days
+# after the date they carry (moderation), and a deleted one should go. 30 days is
+# also what glassdoor_reviews_aggregate's refresh policy covers (migration 138), so
+# everything the run rewrites is re-aggregated without a hand refresh.
+#
+# Run it now, with exactly the schedule's arguments:
+#
+#   argo submit --from cronworkflow/glassdoor-reviews -n main
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: glassdoor-reviews
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 4 * * 0"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    workflowTemplateRef: {name: glassdoor-reviews}
+    arguments:
+      parameters:
+        - {name: settling-period, value: "30D"}

@@ -1,0 +1,160 @@
+# indeed/companies loader: maps each stocks_v2 company to its Indeed company page
+# by name, writing INDEED_COMPANY_URL mappings.
+#
+# Manual only - company names change rarely enough that this is run once and
+# again by hand when needed, so it is a template to submit rather than a cron:
+#
+#   argo submit --from workflowtemplate/indeed-companies -n main \
+#     -p proxy='user:pass@host:port'
+#   argo submit --from workflowtemplate/indeed-companies -n main \
+#     -p proxy='user:pass@host:port' -p keys='198808|202304'
+#
+# Runs on azalea's main-gost template: the loader searches Indeed from a browser,
+# solving Cloudflare's challenge every 8 or so searches, and the browser goes through
+# the gost sidecar to proxy, which the loader points gost at -- [user:pass@]host:port,
+# no scheme. A solve gives that browser, not its IP, a new allowance, so the load is
+# split by submitting this several times, each with its own keys and proxy, two to
+# an IP at most.
+#
+# Not time series, so it runs over sentinel times. Without reload, a stock already
+# looked up isn't looked up again, so a run that fails partway is finished by
+# submitting it again. keys restricts the run to a few stock ids, pipe-separated.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: indeed-companies
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: keys, value: ""}
+      - {name: proxy, value: ""}
+      - {name: batch-size, value: "20"}
+  templates:
+    - name: main
+      steps:
+        - - name: load
+            templateRef: {name: azalea, template: main-gost}
+            arguments:
+              parameters:
+                - {name: dataset, value: "indeed/companies"}
+                - {name: start-time, value: "1900-01-01"}
+                - {name: end-time, value: "2100-01-01"}
+                - {name: reload, value: "false"}
+                - {name: update-keys, value: "true"}
+                - {name: keys, value: "{{workflow.parameters.keys}}"}
+                - name: variables
+                  value: |-
+                    proxy={{workflow.parameters.proxy}}
+                    gost_url=http://127.0.0.1:18081
+                    gost_proxy=127.0.0.1:18080
+                    use_xvfb=true
+                    vnc_port=5900
+                    batch_size={{workflow.parameters.batch-size}}
+                - {name: cpu-request, value: "1"}
+                - {name: memory-request, value: "2Gi"}
+                - {name: memory-limit, value: "3Gi"}
+                - {name: active-deadline-seconds, value: "86400"}  # 1d
+---
+# indeed/reviews loader: every review of the Indeed companies stocks are mapped to (see
+# indeed-companies, above), into azalea.indeed_reviews.
+#
+# A WorkflowTemplate, run ad hoc -- the backfill, and then regular runs over recent
+# weeks. Run several at once, on different keys or labels and each with its own
+# proxy, to go faster:
+#
+#   argo submit --from workflowtemplate/indeed-reviews -n main \
+#     -p proxy='user:pass@host:port'
+#   argo submit --from workflowtemplate/indeed-reviews -n main \
+#     -p proxy='user:pass@host:port' -p keys='/cmp/Vera-Bradley|/cmp/Apple'
+#   argo submit --from workflowtemplate/indeed-reviews -n main \
+#     -p proxy='user:pass@host:port' -p start-time="now - 30d" -p settling-period=30D
+#
+# Runs on azalea's main-gost template, as indeed-companies does: each page of reviews
+# is fetched from a browser, which solves Cloudflare's challenge every 8 or so pages,
+# and the browser goes through the gost sidecar to proxy, which the loader points gost
+# at -- [user:pass@]host:port, no scheme. Its display is served over VNC on 5900.
+#
+# Spans are a year at a time, so a company with many reviews is written as it goes;
+# consecutive years share their boundary page, so a backfill fetches each page once.
+# A company that fails is left without a span and picked up by the next run, as is
+# one skipped for having more than max-total-reviews -- in all, as Indeed can't count
+# a window's -- so a backfill can take the smaller companies first. Leave that empty
+# on regular runs, or the larger companies are skipped every time.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: indeed-reviews
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: keys, value: ""}
+      - {name: labels, value: ""}
+      - {name: start-time, value: "2000-01-01"}
+      - {name: end-time, value: "now"}
+      - {name: span-size, value: "365D"}
+      # empty, so an ad hoc run loads only what's missing
+      - {name: settling-period, value: ""}
+      - {name: reload, value: "false", enum: ["true", "false"]}
+      # per page of reviews, for a plain 403 or 429; challenges are solved as they
+      # come, and don't count
+      - {name: max-tries, value: "5"}
+      # skip, without a span, companies with more reviews than this; empty for no limit
+      - {name: max-total-reviews, value: ""}
+      - {name: proxy, value: ""}
+      - {name: cpu-request, value: "1"}
+      - {name: memory-request, value: "2Gi"}
+      - {name: memory-limit, value: "3Gi"}
+      - {name: update-keys, value: "true", enum: ["true", "false"]}
+  templates:
+    - name: main
+      steps:
+        - - name: load
+            templateRef: {name: azalea, template: main-gost}
+            arguments:
+              parameters:
+                - {name: dataset, value: "indeed/reviews"}
+                - {name: start-time, value: "{{workflow.parameters.start-time}}"}
+                - {name: end-time, value: "{{workflow.parameters.end-time}}"}
+                - {name: span-size, value: "{{workflow.parameters.span-size}}"}
+                - {name: settling-period, value: "{{workflow.parameters.settling-period}}"}
+                - {name: reload, value: "{{workflow.parameters.reload}}"}
+                - {name: update-keys, value: "{{workflow.parameters.update-keys}}"}
+                - {name: keys, value: "{{workflow.parameters.keys}}"}
+                - {name: labels, value: "{{workflow.parameters.labels}}"}
+                - name: variables
+                  value: |-
+                    proxy={{workflow.parameters.proxy}}
+                    gost_url=http://127.0.0.1:18081
+                    gost_proxy=127.0.0.1:18080
+                    use_xvfb=true
+                    vnc_port=5900
+                    max_tries={{workflow.parameters.max-tries}}
+                    max_total_reviews={{workflow.parameters.max-total-reviews}}
+                - {name: cpu-request, value: "{{workflow.parameters.cpu-request}}"}
+                - {name: memory-request, value: "{{workflow.parameters.memory-request}}"}
+                - {name: memory-limit, value: "{{workflow.parameters.memory-limit}}"}
+                - {name: active-deadline-seconds, value: "604800"}  # 7d

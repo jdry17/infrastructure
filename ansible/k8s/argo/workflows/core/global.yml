@@ -1,0 +1,124 @@
+# Global (topic) graph, migrated from the topic-graph cronjob. Runs at
+# 06:00 so the regional universe graphs can use its output.
+# Regions are deliberately separate workflows staggered by schedule (as the
+# original cronjobs were); universe graphs use the topic graph output from the
+# global workflow's earlier slot.
+#
+# The topic graph run itself is factored out into workflows/core/topic.yml, a
+# WorkflowTemplate that can also be submitted standalone
+# (argo submit --from workflowtemplate/topic); this cron workflow just
+# templateRef's it, passing through the same nodes/excludes/resume overrides.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: global
+  namespace: <% k8s_namespace %>
+  labels:
+    group: core
+spec:
+  workflowMetadata:
+    labels:
+      group: core
+  schedules:
+    - "0 6 * * 1-5"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # comma-separated, e.g. "foo,bar". Override for an ad hoc run with
+        # `argo submit --from cronworkflow/global -p nodes=foo`.
+        # only compute postgres nodes so signal values aren't held in memory
+        # - they still run, and are written, since graph_run_status waits on them
+        - name: nodes
+          value: "postgres/*"
+        - name: excludes
+          value: ""
+        # "false" drops --resume, forcing a full recompute instead of using
+        # stored data. Override per ad hoc run with `-p resume=false`.
+        - name: resume
+          value: "true"
+          enum: ["true", "false"]
+    imagePullSecrets:
+      - name: registry-credentials
+    volumes:
+      - name: pytrade-config
+        configMap:
+          name: pytrade-config
+    templates:
+      - name: main
+        dag:
+          tasks:
+            # stocks_v2 and its ciq mappings, which active_stocks_v2 is built
+            # from, are loaded weekly by data/ciq.yml (ciq-stocks). stock_screen
+            # refreshes live in the regional workflows, after each graph run.
+            - name: refresh-active-stocks
+              template: refresh-active-stocks
+            - name: topic
+              templateRef:
+                name: topic
+                template: main
+              arguments:
+                parameters:
+                  - name: nodes
+                    value: "{{workflow.parameters.nodes}}"
+                  - name: excludes
+                    value: "{{workflow.parameters.excludes}}"
+                  - name: resume
+                    value: "{{workflow.parameters.resume}}"
+            # prunes arctic snapshots from runs prior to the one this workflow
+            # just wrote; see workflows/core/graph-cleanup.yml. The topic graph
+            # writes graph_runs but not signal_values, so only snapshots are pruned
+            - name: cleanup-old-runs
+              templateRef:
+                name: graph-cleanup
+                template: main
+              arguments:
+                parameters:
+                  - name: graph
+                    value: topic
+              dependencies:
+                - topic
+
+      - name: refresh-active-stocks
+        metadata:
+          labels:
+            app: global-refresh-active-stocks
+            type: graph
+        activeDeadlineSeconds: 3600  # 1h
+        container:
+          image: "<% datasets_image %>"
+          imagePullPolicy: Always
+          command: ["python", "-c"]
+          args:
+            - |
+              import sqlalchemy as sa
+              from pytrade.data.postgres import sqlalchemy_engine
+              with sqlalchemy_engine().connect() as conn:
+                  conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+                  conn.execute(sa.text("REFRESH MATERIALIZED VIEW CONCURRENTLY active_stocks_v2"))
+              print("refreshed active_stocks_v2")
+          env:
+            - name: PYTRADE_PROFILE
+              value: main
+            - name: PYTRADE_CONFIG_PATH
+              value: /etc/pytrade/config.yml
+            - name: PYTRADE_POSTGRES_APPLICATION_NAME
+              value: global-refresh-active-stocks
+          # the refresh runs server-side in postgres; this pod just waits
+          resources:
+            requests:
+              cpu: 100m
+              memory: 100Mi
+            limits:
+              memory: 500Mi
+          volumeMounts:
+            - name: pytrade-config
+              mountPath: /etc/pytrade
+              readOnly: true

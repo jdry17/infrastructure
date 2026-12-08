@@ -1,0 +1,265 @@
+# Reddit pipeline: pushshift -> mentions -> sentiment, run daily by the
+# CronWorkflow below, each stage calling the azalea base (workflows/data/base.yml)
+# directly. Plus reddit-mention-counts, which is not part of the daily pipeline
+# and so is a WorkflowTemplate with no schedule of its own.
+#
+# Why it is safe to run the whole chain every day, even though a Pushshift monthly
+# file lands only once a month and on no fixed date: each loader declines to write
+# a span when its own source isn't ready (see their module docstrings). pushshift
+# returns no keys for a month with no source file; mentions returns no keys for a
+# span whose months aren't all spanned by pushshift for both comments and
+# submissions. So most days every stage finds nothing to do and exits, and on the
+# day a file lands that month flows through all three -- exactly once.
+#
+# Unsharded: mentions and sentiment each pass no --label at all, so every key is
+# loaded by one pod. Sharding exists to parallelize a long backfill, and there is
+# no backfill here -- nearly every span is a no-op, and on the one day a month
+# does land it is a single month. A backfill is submitted against azalea
+# directly, with --label "partition=(00,28,50,78,a0,c8,f0)" and a wider span-size.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: reddit-mention-counts
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: start-time, value: ""}
+      - {name: end-time, value: ""}
+      - {name: reload, value: "false", enum: ["false", "true"]}
+  templates:
+      - name: main
+        dag:
+          tasks:
+            - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "reddit/mention_counts"}
+                  - {name: start-time, value: "{{workflow.parameters.start-time}}"}
+                  - {name: end-time, value: "{{workflow.parameters.end-time}}"}
+                  - {name: span-size, value: "MS"}
+                  - {name: update-keys, value: "true"}
+                  - {name: reload, value: "{{workflow.parameters.reload}}"}
+                  - {name: variables, value: "data_dir=s3://orthogonalresearch-pqkgn"}
+                  # no cpu limit: alternates between s3 reads and duckdb regex matching across
+                  # up to 256 partitions, so it benefits from bursting like reddit/pushshift.
+                  # memory limit at ~1.33x request -- this loader's real peak hasn't been
+                  # measured yet, so burst headroom is safer than none until it has been
+                  - {name: cpu-request, value: "3.5"}
+                  - {name: memory-request, value: "6Gi"}
+                  - {name: memory-limit, value: "8Gi"}
+                  - {name: active-deadline-seconds, value: "604800"}  # 168h (7d)
+---
+# Reddit content loader: monthly Pushshift dumps -> the parquet lake in Spaces.
+# Its own CronWorkflow rather than a job inside `reddit` below, so it can be run,
+# retried and sized on its own -- it is the only stage that needs a scratch disk,
+# and a month of comments is hours of work.
+#
+# Runs earlier than `reddit` so a month that lands today is usually matched the
+# same day. Nothing breaks if it isn't: reddit/mentions returns no keys until
+# pushshift has spanned a month for both comments and submissions, so it simply
+# picks the month up on the next day's run.
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+#
+# argo submit --from cronworkflow/reddit-pushshift -n main --entrypoint pushshift -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: reddit-pushshift
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 1 * * *"
+  # converting a recent month of comments can outlive the next schedule
+  concurrencyPolicy: Forbid
+  suspend: false
+  # each run's 1Ti scratch disk is owned by its pod (see azalea's main-scratch),
+  # so a kept pod keeps its disk. Only the latest failed run is kept, for its
+  # logs; older ones, and their disks, are deleted
+  failedJobsHistoryLimit: 1
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    # the scratch disk is released as soon as a run succeeds, since gc'ing the pod
+    # gc's its claim (as in torrent.yml); failed pods are kept so their logs can
+    # still be read
+    podGC:
+      strategy: OnWorkflowSuccess
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: pushshift, template: pushshift}
+
+      # both kinds in the one pod: azalea runs a batch at a time (batch_fn gives
+      # one per kind), so they never contend for the scratch volume or the
+      # .ndjson cache. main-scratch, since a month's decompressed .ndjson and
+      # duckdb spill need real disk
+      - name: pushshift
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main-scratch}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "reddit/pushshift"}
+                  # 2020-01 is the first month in the lake. Starting from the
+                  # beginning every day is what makes this self-healing: azalea
+                  # turns only the months with no span into tasks, so a month that
+                  # failed or was never published is retried, and everything
+                  # already loaded is skipped without opening a file
+                  - {name: start-time, value: "2020-01-01"}
+                  # the first of the current month, evaluated by the container's
+                  # own shell. The loader refuses a span that isn't month-aligned,
+                  # and a month still in progress has no source file anyway
+                  - {name: end-time, value: "$(date -u +'%Y-%m-01')"}
+                  - {name: span-size, value: "MS"}
+                  - {name: update-keys, value: "true"}
+                  - {name: raise-if-error, value: "true"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      source_dir=s3://orthogonalresearch-lkjsd
+                      sink_dir=s3://orthogonalresearch-pqkgn
+                      tmp_dir=/data
+                      mem_limit=4GB
+                  - {name: cpu-request, value: "3.5"}
+                  - {name: memory-request, value: "6Gi"}
+                  - {name: memory-limit, value: "8Gi"}
+                  - {name: active-deadline-seconds, value: "604800"}  # 168h (7d)
+                  - {name: scratch-size, value: "1Ti"}
+                  - {name: scratch-path, value: "/data"}
+
+---
+# The daily reddit pipeline downstream of the lake: mentions -> sentiment. The
+# pushshift stage that fills the lake is its own CronWorkflow above.
+#
+# Safe to run every day even though a Pushshift monthly file lands only once a
+# month and on no fixed date: mentions returns no keys for a span whose months
+# aren't all spanned by pushshift for both comments and submissions, so most days
+# it finds nothing to do and exits, and on the day a month becomes available it
+# flows through both stages exactly once.
+#
+# Unsharded: each job passes no partition label, so one pod covers every key.
+# Sharding exists to parallelize a long backfill, and there is no backfill here.
+# A backfill is submitted against azalea directly, with --label
+# "partition=(00,28,50,78,a0,c8,f0)" and a wider span-size.
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+# Jobs: mentions, sentiment.
+#
+# argo submit --from cronworkflow/reddit -n main --entrypoint mentions -p labels=topic_id=23
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: reddit
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 3 * * *"
+  # a run can outlive the next schedule -- sentiment waits on Gemini's batch API
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded (see the header)
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: mentions, template: mentions}
+            - name: sentiment
+              template: sentiment
+              dependencies: [mentions]
+
+      - name: mentions
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "reddit/mentions"}
+                  - {name: start-time, value: "2020-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-01')"}
+                  # MS, not the loader's own 3MS default: a 3-month span is
+                  # blocked until all three of its months are in the lake, so a
+                  # quarter's first month would wait on its third
+                  - {name: span-size, value: "24MS"}
+                  - {name: update-keys, value: "true"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      data_dir=s3://orthogonalresearch-pqkgn
+                      mem_limit=2GB
+                      threads=1
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "5Gi"}
+                  - {name: memory-limit, value: "6Gi"}
+                  - {name: active-deadline-seconds, value: "604800"}  # 168h (7d)
+
+      # reads azalea.reddit_mentions, so it runs after the rows are in. Sentinel
+      # times and --reload: data_fn excludes mentions already scored, which is
+      # what prevents rework, not azalea span logic
+      - name: sentiment
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "reddit/sentiment"}
+                  - {name: start-time, value: "1900-01-01"}
+                  - {name: end-time, value: "2100-01-01"}
+                  - {name: reload, value: "true"}
+                  - {name: update-keys, value: "true"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  # batch-size well above the loader's default of 100: one pod
+                  # covers every partition here, so per-call overhead is felt most
+                  - name: variables
+                    value: |-
+                      google_api_key=<% gemini_api_key %>
+                      batch_size=500
+                  - {name: cpu-request, value: "250m"}
+                  - {name: memory-request, value: "2Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "604800"}  # 168h (7d)

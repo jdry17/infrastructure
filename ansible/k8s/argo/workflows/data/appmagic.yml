@@ -1,0 +1,194 @@
+# AppMagic loaders, migrated from the helm loader cronjob. tokens logs in to
+# AppMagic and caches the resulting auth token/cf_clearance in kv_store;
+# names and rankings both just read that cached token, so they gate on tokens.
+# rankings also gates on names, since names' request is much cheaper to skip
+# if it's going to fail anyway. downloads then gates on rankings, since it
+# reads rankings' output (azalea.appmagic_rankings) rather than the API.
+#
+# Split into a WorkflowTemplate holding the actual work and a CronWorkflow that
+# only schedules it. Submit the template directly to run it ad hoc:
+#   argo submit --from workflowtemplate/appmagic
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+# Jobs: tokens, names, rankings, downloads.
+#
+# argo submit --from cronworkflow/appmagic -n main --entrypoint rankings -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: appmagic
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 3 * * 6"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    # vnc-port: set via `argo submit --from workflowtemplate/appmagic -p
+    # vnc-port=5900` to watch the tokens loader's browser live over VNC
+    # (kubectl port-forward directly to the pod once it's running). Left
+    # empty, it's disabled - Argo parameters are always strings, so "" is the
+    # closest thing to None/unset.
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    imagePullSecrets:
+      - name: registry-credentials
+    volumes:
+      - name: pytrade-config
+        configMap:
+          name: pytrade-config
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - name: tokens
+              template: tokens
+            - name: names
+              template: names
+              dependencies:
+                - tokens
+            - name: rankings
+              template: rankings
+              dependencies: [names]
+            - name: downloads
+              template: downloads
+              dependencies: [rankings]
+      - name: tokens
+        metadata:
+          labels:
+            app: appmagic-tokens
+            type: loader
+        activeDeadlineSeconds: 3600  # 1h
+        container:
+          image: "<% loaders_image %>"
+          imagePullPolicy: Always
+          workingDir: /usr/local/app/loaders/loaders/ad_hoc/appmagic/tokens
+          command: ["bash", "-c"]
+          args:
+            - >-
+              VNC_ARG="";
+              [ -n "5900" ] &&
+              VNC_ARG="--vnc-port 5900";
+              python main.py
+              --email info@orthogonalresearch.com
+              --ms-client-id a00101f9-9be8-422d-8911-52983f734e80
+              --ms-authority https://login.microsoftonline.com/7f3b5092-4741-4bba-bf6e-57565d9bb5c5
+              --ms-secret xUY8Q~pwTDuK_86edOVx07nTFWUtOlcSF1-s2a87
+              --proxy socks5://gost-service.main:11080
+              --use-xvfb
+              $VNC_ARG
+          env:
+            - name: PYTRADE_PROFILE
+              value: main
+            - name: PYTRADE_CONFIG_PATH
+              value: /etc/pytrade/config.yml
+            - name: PYTRADE_POSTGRES_APPLICATION_NAME
+              value: appmagic-tokens-loader
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              memory: 2Gi
+          volumeMounts:
+            - name: pytrade-config
+              mountPath: /etc/pytrade
+
+      - name: names
+        metadata:
+          labels:
+            app: appmagic-names
+            type: loader
+        activeDeadlineSeconds: 3600  # 1h
+        container:
+          image: "<% loaders_image %>"
+          imagePullPolicy: Always
+          workingDir: /usr/local/app/loaders/loaders/ad_hoc/appmagic/names
+          command: ["bash", "-c"]
+          args:
+            - >-
+              python main.py
+              --http-proxy socks5h://gost-service.main:11080
+              --https-proxy socks5h://gost-service.main:11080
+          env:
+            - name: PYTRADE_PROFILE
+              value: main
+            - name: PYTRADE_CONFIG_PATH
+              value: /etc/pytrade/config.yml
+            - name: PYTRADE_POSTGRES_APPLICATION_NAME
+              value: appmagic-names-loader
+          resources:
+            requests:
+              cpu: "1"
+              memory: 3Gi
+            limits:
+              memory: 3Gi
+          volumeMounts:
+            - name: pytrade-config
+              mountPath: /etc/pytrade
+
+      - name: rankings
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "appmagic/rankings/free/1D"}
+                  - {name: start-time, value: "2017-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "100D"}
+                  - {name: buffer-period, value: "6H"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  # mustn't set max delay too high below - otherwise takes forever!
+                  - name: variables
+                    value: |-
+                      retry_initial_interval=60
+                      retry_multiplier=2
+                      retry_max_interval=1800
+                      max_tries=10
+                      max_delay=5
+                      batch_size=100
+                      http_proxy=socks5h://gost-service.main:11080
+                      https_proxy=socks5h://gost-service.main:11080
+                  - {name: cpu-request, value: "100m"}
+                  - {name: memory-request, value: "4Gi"}
+                  - {name: memory-limit, value: "4Gi"}
+                  - {name: active-deadline-seconds, value: "36000"}  # 10h
+
+      - name: downloads
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "app/downloads"}
+                  - {name: start-time, value: "2017-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: update-keys, value: "true"}
+                  - {name: reload, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "batch_size=500"}
+                  - {name: cpu-request, value: "500m"}
+                  - {name: memory-request, value: "2Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "21600"}  # 6h
+  

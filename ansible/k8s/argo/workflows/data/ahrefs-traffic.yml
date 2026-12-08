@@ -1,0 +1,71 @@
+# Ahrefs organic traffic loader. Monthly: rows are one per domain per month, so
+# each run loads the month just finished. A key's first run backfills its
+# history from start-time.
+#
+# Separate from ahrefs.yml (ahrefs/top) so the two can be scheduled, run and
+# suspended independently.
+#
+# The loader itself is workflows/data/base.yml (the azalea WorkflowTemplate);
+# this only supplies the arguments. Any ds load option not named here keeps the
+# base's default, which is to omit the flag. Repeatable options (keys, labels,
+# variables) are pipe-separated.
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+#
+# argo submit --from cronworkflow/ahrefs-traffic -n main --entrypoint traffic -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: ahrefs-traffic
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 3 1 * *"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: traffic, template: traffic}
+
+      - name: traffic
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "ahrefs/traffic"}
+                  # get_traffic raises unless both ends fall on a month boundary,
+                  # so end-time is the 1st of this month, not today
+                  - {name: start-time, value: "2023-09-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-01')"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      api_key=<% ahrefs_api_key %>
+                  - {name: cpu-request, value: "250m"}
+                  - {name: memory-request, value: "500Mi"}
+                  - {name: memory-limit, value: "1Gi"}
+                  - {name: active-deadline-seconds, value: "21600"}  # 6h

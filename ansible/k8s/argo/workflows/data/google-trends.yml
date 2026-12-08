@@ -1,0 +1,83 @@
+# Google Trends loader, migrated from the helm loader cronjob.
+#
+# Split into a WorkflowTemplate holding the actual work and a CronWorkflow that
+# only schedules it. Submit the template directly to run it ad hoc:
+#   argo submit --from workflowtemplate/google-trends
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+# labels defaults to the scheduled filter here, so pass labels="" to run unfiltered.
+#
+# argo submit --from cronworkflow/google-trends -n main --entrypoint trends -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: google-trends
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "0 18 * * 6"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes. Unlike the other crons this
+        # defaults to the filter the schedule has always used rather than empty;
+        # a one-off unfiltered run needs -p labels=""
+        - name: labels
+          value: |-
+            stock_country=BE
+            stock_country=CA
+            stock_country=CH
+            stock_country=DE
+            stock_country=DK
+            stock_country=FI
+            stock_country=FR
+            stock_country=GB
+            stock_country=IT
+            stock_country=NO
+            stock_country=SE
+            stock_country=US
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: trends, template: trends}
+
+      - name: trends
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "google/trends/1D"}
+                  - {name: start-time, value: "2017-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "40D"}
+                  - {name: buffer-period, value: "6H"}
+                  - {name: span-size, value: "730D"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      api_key=<% searchapi_api_key %>
+                      chunk_scale_periods=20
+                      freq=1D
+                  - {name: cpu-request, value: "250m"}
+                  - {name: memory-request, value: "500Mi"}
+                  - {name: memory-limit, value: "1Gi"}
+                  - {name: active-deadline-seconds, value: "259200"}  # 72h

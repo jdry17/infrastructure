@@ -1,0 +1,118 @@
+# Cisco umbrella rankings loaders, migrated from the helm loader cronjobs.
+# slice is a sub-dataset of rankings, so it's chained after rankings rather
+# than keeping the old 75-minute schedule stagger. traffic consumes slice's
+# output (azalea.cisco_rankings), so it's chained after slice; it does a full
+# --reload every run (no --span-size = one span over the whole range), since
+# its Covid correction rescales against year-long windows and recompute is
+# cheap.
+#
+# Split into a WorkflowTemplate holding the work and a CronWorkflow that only
+# schedules it, so a single step can be re-run without the whole chain:
+#   argo submit --from workflowtemplate/cisco --entrypoint traffic
+# traffic reads azalea.cisco_rankings straight from postgres, so run on its own
+# it uses whatever rankings are already there rather than a fresh slice.
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+# Jobs: rankings, slice, traffic.
+#
+# argo submit --from cronworkflow/cisco -n main --entrypoint rankings -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: cisco
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "30 7 * * *"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: rankings, template: rankings}
+            - name: slice
+              template: slice
+              dependencies: [rankings]
+            - name: traffic
+              template: traffic
+              dependencies: [slice]
+
+      - name: rankings
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "cisco/rankings"}
+                  - {name: start-time, value: "2017-02-08"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "3D"}
+                  - {name: span-size, value: "5D"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      suffixes=com,co.uk,io
+                      include_subdomains=true
+                  - {name: cpu-request, value: "1"}
+                  - {name: memory-request, value: "1Gi"}
+                  - {name: memory-limit, value: "2Gi"}
+                  - {name: active-deadline-seconds, value: "3600"}  # 1h
+
+      - name: slice
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "cisco/rankings/slice"}
+                  - {name: start-time, value: "2017-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: settling-period, value: "3D"}
+                  - {name: span-size, value: "10D"}
+                  - {name: reload, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: cpu-request, value: "2"}
+                  - {name: memory-request, value: "1Gi"}
+                  - {name: memory-limit, value: "2Gi"}
+                  - {name: active-deadline-seconds, value: "3600"}  # 1h
+
+      - name: traffic
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "cisco/traffic"}
+                  - {name: start-time, value: "2017-01-01"}
+                  - {name: end-time, value: "$(date -u +'%Y-%m-%d')"}
+                  - {name: update-keys, value: "true"}
+                  - {name: reload, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: variables, value: "batch_size=500"}
+                  - {name: cpu-request, value: "500m"}
+                  - {name: memory-request, value: "2Gi"}
+                  - {name: memory-limit, value: "3Gi"}
+                  - {name: active-deadline-seconds, value: "21600"}  # 6h

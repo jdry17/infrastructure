@@ -1,0 +1,18 @@
+#!/bin/bash
+# Abort commit if any tracked ansible vault file is decrypted
+
+VAULT_FILES=(
+  "ansible/env/prod.yml"
+)
+
+for f in "${VAULT_FILES[@]}"; do
+  if git diff --cached --name-only | grep -qF "$f" || git ls-files --cached "$f" | grep -qF "$f"; then
+    if git show ":$f" 2>/dev/null | head -1 | grep -qv '^\$ANSIBLE_VAULT'; then
+      echo "ERROR: $f appears to be decrypted. Encrypt it before committing:"
+      echo "  ansible-vault encrypt $f"
+      exit 1
+    fi
+  fi
+done
+
+exit 0

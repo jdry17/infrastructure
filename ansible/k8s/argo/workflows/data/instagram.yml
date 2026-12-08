@@ -1,0 +1,64 @@
+# Instagram stats loader, migrated from the helm loader cronjob.
+# Named after the data source so related jobs can join this workflow later.
+#
+# Run one job on its own, with exactly the arguments the schedule uses.
+# --entrypoint skips the dag, and so its dependencies; labels is optional and
+# restricts the run to the keys it matches.
+#
+# argo submit --from cronworkflow/instagram -n main --entrypoint stats -p labels=topic_id=23
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: instagram
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  schedules:
+    - "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  suspend: false
+  workflowSpec:
+    entrypoint: main
+    serviceAccountName: argo-workflow
+    arguments:
+      parameters:
+        # scopes whichever job this run executes -- empty for the schedule, set
+        # at submit time to restrict which keys are loaded
+        - {name: labels, value: ""}
+    templates:
+      - name: main
+        dag:
+          tasks:
+            - {name: stats, template: stats}
+
+      - name: stats
+        steps:
+          - - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "instagram/stats"}
+                  - {name: start-time, value: "now-1s"}
+                  - {name: end-time, value: "now"}
+                  - {name: update-keys, value: "true"}
+                  - {name: fail-under, value: "0.75"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - name: variables
+                    value: |-
+                      account_id=<% instagram_account_id %>
+                      access_token=<% instagram_access_token %>
+                  - {name: cpu-request, value: "250m"}
+                  - {name: memory-request, value: "500Mi"}
+                  - {name: memory-limit, value: "1Gi"}
+                  # was 18000 (5h); a full scrape of ~10k usernames now takes ~50h since
+                  # get_business_discovery_data waits ~1h on each 403 (rate-limit) - give
+                  # it enough headroom to actually finish instead of getting killed mid-run
+                  - {name: active-deadline-seconds, value: "360000"}  # 100h

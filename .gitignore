@@ -1,0 +1,14 @@
+crash.log
+ansible/k8s/configs/
+ansible/vault_pass.txt
+.claude/
+__pycache__/
+.idea/
+alembic/database_url.txt
+
+# Terraform
+*.tfvars
+*.tfvars.json
+*.tfstate
+*.tfstate.*
+.terraform/

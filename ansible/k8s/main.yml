@@ -1,0 +1,93 @@
+- name: Apply Kubernetes manifests
+  hosts: localhost
+  gather_facts: no
+  vars:
+    kubeconfig_path: "{{ playbook_dir }}/configs/{{ env_name }}.yml"
+
+  tasks:
+    - name: Create main namespace
+      k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        name: main
+        kind: Namespace
+        state: present
+    - name: Create monitoring namespace
+      k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        name: monitoring
+        kind: Namespace
+        state: present
+
+    - name: Add Helm repositories
+      kubernetes.core.helm_repository:
+        name: "{{ item.name }}"
+        repo_url: "{{ item.repo_url }}"
+      loop:
+        # need grafana for linux
+        - name: grafana
+          repo_url: https://grafana.github.io/helm-charts
+        - name: ingress-nginx
+          repo_url: https://kubernetes.github.io/ingress-nginx
+        - name: argo
+          repo_url: https://argoproj.github.io/argo-helm
+
+    - name: Deploy Helm charts
+      kubernetes.core.helm:
+        name: "{{ item.name }}"
+        chart_ref: "{{ item.chart_ref }}"
+        chart_version: "{{ item.chart_version }}"
+        update_repo_cache: True
+        values: "{{ lookup('template', playbook_dir + '/helm/values/' + item.name + '.yml.j2') | from_yaml if item.values_file | default(true) else omit }}"
+        release_namespace: "{{ item.release_namespace }}"
+        create_namespace: true
+        kubeconfig: "{{ kubeconfig_path }}"
+      loop:
+        - name: ingress-nginx
+          chart_ref: ingress-nginx/ingress-nginx
+          chart_version: 4.12.1
+          release_namespace: ingress-nginx
+          values_file: false
+        - name: argo-workflows
+          chart_ref: argo/argo-workflows
+          chart_version: 1.0.20
+          release_namespace: argo
+        # metrics, logs, traces and profiles, collected by grafana alloy and
+        # shipped to grafana cloud - nothing is stored in the cluster. Deploys
+        # the alloy operator, which creates one further helm release per entry
+        # in the chart's `collectors` map, so `helm list` shows six releases
+        # where only this one is managed here.
+        - name: grafana-k8s-monitoring
+          chart_ref: grafana/k8s-monitoring
+          chart_version: 4.3.1
+          release_namespace: monitoring
+
+    - name: Apply Kubernetes manifests
+      k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        state: present
+        apply: true
+        # must use from_yaml_all so all defintions in each file are created
+        definition: "{{ lookup('template', item) | from_yaml_all }}"
+      # use explicit loop here so we can control order manifests are applied
+      loop:
+        - "{{ playbook_dir }}/manifests/main/website.yml.j2"
+        - "{{ playbook_dir }}/manifests/main/config/pytrade.yml.j2"
+        - "{{ playbook_dir }}/manifests/main/gost.yml.j2"
+        - "{{ playbook_dir }}/manifests/main/registry-creds.yml.j2"
+        - "{{ playbook_dir }}/manifests/main/account.yml.j2"
+# have removed research namespace, but may re-add in future so leaving below for reference
+#        - "{{ playbook_dir }}/manifests/research/rbac.yml.j2"
+#        - "{{ playbook_dir }}/manifests/research/config/pytrade.yml.j2"
+
+    - name: Apply Argo workflows
+      k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        state: present
+        apply: true
+        # <% %> rather than jinja's default {{ }}: argo's own parameter syntax is
+        # {{...}}, and every reference to it would otherwise have to be escaped
+        # one expression at a time. Only this task's files are affected - the
+        # helm values and manifests above are separate lookups and keep {{ }}
+        definition: "{{ lookup('template', item, variable_start_string='<%', variable_end_string='%>') | from_yaml_all }}"
+      loop: "{{ query('fileglob', playbook_dir + '/argo/workflows/data/*.yml')
+                + query('fileglob', playbook_dir + '/argo/workflows/core/*.yml') }}"

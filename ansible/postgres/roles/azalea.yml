@@ -1,0 +1,104 @@
+# Writes everything azalea produces: its own schema, and the framework's own tables,
+# which sit in public rather than the azalea schema. A group role, so any service
+# that runs loaders can be granted it rather than granted these privileges directly.
+- name: Configure azalea role
+  hosts: localhost
+  gather_facts: no
+
+  vars_files:
+    - ../vars.yml
+
+  vars:
+    role: azalea
+    schema: azalea
+    dataset_tables:
+      - datasets
+      - dataset_keys
+      - dataset_key_labels
+      - dataset_spans
+    # dataset_keys is keyed on dataset_id and key, so has no sequence
+    dataset_sequences:
+      - datasets_id_seq
+      - dataset_key_labels_id_seq
+      - dataset_spans_id_seq
+
+  module_defaults:
+    community.postgresql.postgresql_user: "{{ pg_login }}"
+    community.postgresql.postgresql_privs: "{{ pg_login }}"
+
+  tasks:
+    - name: Create role
+      community.postgresql.postgresql_user:
+        name: "{{ role }}"
+        role_attr_flags: NOLOGIN
+
+    - name: Grant usage on azalea schema
+      community.postgresql.postgresql_privs:
+        type: schema
+        objs: "{{ schema }}"
+        privs: USAGE
+        roles: "{{ role }}"
+
+    - name: Grant write on existing azalea tables
+      community.postgresql.postgresql_privs:
+        type: table
+        schema: "{{ schema }}"
+        objs: ALL_IN_SCHEMA
+        privs: "{{ write | join(',') }}"
+        roles: "{{ role }}"
+
+    # without this an insert into any table with an autoincrement key fails
+    - name: Grant usage on existing azalea sequences
+      community.postgresql.postgresql_privs:
+        type: sequence
+        schema: "{{ schema }}"
+        objs: ALL_IN_SCHEMA
+        privs: USAGE,SELECT
+        roles: "{{ role }}"
+
+    # postgres scopes default privileges to a creating role -- there is no form that
+    # covers any creator. Targeting the admin this playbook connects as is enough
+    # while it owns every table in the schema, which it does today. Anything created
+    # by another role is picked up by the grant on existing tables above, next run
+    - name: Grant write on azalea tables created from now on
+      community.postgresql.postgresql_privs:
+        type: default_privs
+        schema: "{{ schema }}"
+        objs: TABLES
+        privs: "{{ write | join(',') }}"
+        roles: "{{ role }}"
+        target_roles: "{{ postgres_user }}"
+
+    - name: Grant usage on azalea sequences created from now on
+      community.postgresql.postgresql_privs:
+        type: default_privs
+        schema: "{{ schema }}"
+        objs: SEQUENCES
+        privs: USAGE,SELECT
+        roles: "{{ role }}"
+        target_roles: "{{ postgres_user }}"
+
+    - name: Grant usage on public schema
+      community.postgresql.postgresql_privs:
+        type: schema
+        objs: public
+        privs: USAGE
+        roles: "{{ role }}"
+
+    # named rather than granted schema wide, since the role has no business with the
+    # rest of public
+    - name: Grant write on dataset tables
+      community.postgresql.postgresql_privs:
+        type: table
+        schema: public
+        objs: "{{ dataset_tables | join(',') }}"
+        privs: "{{ write | join(',') }}"
+        roles: "{{ role }}"
+
+    - name: Grant usage on dataset sequences
+      community.postgresql.postgresql_privs:
+        type: sequence
+        schema: public
+        objs: "{{ dataset_sequences | join(',') }}"
+        privs: USAGE,SELECT
+        roles: "{{ role }}"

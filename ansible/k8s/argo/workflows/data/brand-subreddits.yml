@@ -1,0 +1,91 @@
+# brand/subreddits loader: for each BRAND topic, Claude judges which of the
+# subreddits its terms were most mentioned in (per reddit/mention_counts) are a
+# genuine, opinion-bearing source of consumer sentiment about the brand, rather
+# than coincidental name matches or mentions with no opinion in them (ticker
+# chatter, deal alerts). The subreddits it keeps are then trimmed in code to the
+# fewest that still cover min-coverage of their combined mentions.
+#
+# Runs after reddit/mention_counts, which this reads mention counts from, and
+# after subreddit_meta has been populated, which this reads descriptions from.
+# Unlike brand/mappings and stock/brands there is no research step -- everything
+# Claude is given is already in hand -- so there are no search/fetch parameters
+# here, and no continuation loop: a response either finishes or refuses in one
+# turn.
+#
+# Manual only - there is nothing to poll for, since which subreddits a brand
+# belongs in changes on the timescale of a subreddit's own life, not days, and
+# every run spends real API credit. Submit from the argo UI, filling in the
+# parameters first.
+#
+# Keys are labelled the same way brand/mappings' are: the stock, industry and
+# country of every company that has ever owned the brand, and whether any of
+# them still trades. Left empty, every key loads.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: brand-subreddits
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: keys, value: ""}
+      - {name: labels, value: ""}
+      - {name: reload, value: "false", enum: ["false", "true"]}
+      - {name: update-keys, value: "true", enum: ["true", "false"]}
+      - {name: fail-under, value: ""}
+      - {name: model, value: ""}
+      - {name: effort, value: ""}
+      - {name: max-tokens, value: ""}
+      - {name: max-candidates, value: ""}
+      - {name: min-mentions, value: ""}
+      - {name: min-coverage, value: ""}
+      - {name: poll-interval, value: ""}
+      - {name: eager-execution, value: ""}
+      - {name: batch-ids, value: ""}
+      - {name: cpu-request, value: "250m"}
+      - {name: memory-request, value: "2Gi"}
+      - {name: memory-limit, value: "3Gi"}
+  templates:
+      - name: main
+        dag:
+          tasks:
+            - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "brand/subreddits"}
+                  # which subreddits a brand belongs in is not time varying, so sentinel times
+                  - {name: start-time, value: "1900-01-01"}
+                  - {name: end-time, value: "2100-01-01"}
+                  - {name: keys, value: "{{workflow.parameters.keys}}"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: update-keys, value: "{{workflow.parameters.update-keys}}"}
+                  - {name: reload, value: "{{workflow.parameters.reload}}"}
+                  - {name: fail-under, value: "{{workflow.parameters.fail-under}}"}
+                  - name: variables
+                    value: |-
+                      anthropic_api_key=<% anthropic_api_key %>
+                      model={{workflow.parameters.model}}
+                      effort={{workflow.parameters.effort}}
+                      max_tokens={{workflow.parameters.max-tokens}}
+                      max_candidates={{workflow.parameters.max-candidates}}
+                      min_mentions={{workflow.parameters.min-mentions}}
+                      min_coverage={{workflow.parameters.min-coverage}}
+                      poll_interval={{workflow.parameters.poll-interval}}
+                      eager_execution={{workflow.parameters.eager-execution}}
+                      batch_ids={{workflow.parameters.batch-ids}}
+                  - {name: cpu-request, value: "{{workflow.parameters.cpu-request}}"}
+                  - {name: memory-request, value: "{{workflow.parameters.memory-request}}"}
+                  - {name: memory-limit, value: "{{workflow.parameters.memory-limit}}"}
+                  - {name: active-deadline-seconds, value: "108000"}  # 30h

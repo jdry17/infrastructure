@@ -1,0 +1,88 @@
+# stock/brands loader: Claude researches each company's consumer-facing brands with
+# the web search tool, creating a BRAND topic per brand and a stock_mappings_v2 row
+# linking it to the stock.
+#
+# Manual only - there is nothing to poll for, since a company's brand portfolio
+# changes on the timescale of acquisitions rather than days, and every run spends
+# real API credit. Submit from the argo UI, filling in the parameters first.
+#
+# The run costs roughly $0.15 a company at sonnet 5 batch rates, so restrict it with
+# labels: "country=GB,industry_id=33" is the ~43 UK specialty retailers. Left empty,
+# every key in the dataset loads.
+#
+# NOTE: ansible templates this file with non-default jinja delimiters (see the
+# "Apply Argo workflows" task), so argo's own {{...}} needs no escaping.
+
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: stock-brands
+  namespace: <% k8s_namespace %>
+  labels:
+    group: data
+spec:
+  workflowMetadata:
+    labels:
+      group: data
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  arguments:
+    parameters:
+      - {name: start-time, value: "1900-01-01"}
+      - {name: end-time, value: "2100-01-01"}
+      - {name: keys, value: ""}
+      - name: labels
+        value: |-
+          country=GB
+          industry_id=33
+      - {name: reload, value: "false", enum: ["false", "true"]}
+      - {name: update-keys, value: "true", enum: ["true", "false"]}
+      - {name: fail-under, value: ""}
+      - {name: model, value: ""}
+      - {name: effort, value: ""}
+      - {name: max-searches, value: ""}
+      - {name: max-fetches, value: ""}
+      - {name: max-content-tokens, value: ""}
+      - {name: max-continuations, value: ""}
+      - {name: max-tokens, value: ""}
+      - {name: poll-interval, value: ""}
+      - {name: batch-size, value: ""}
+      - {name: batch-ids, value: ""}
+      - {name: cpu-request, value: "250m"}
+      - {name: memory-request, value: "1Gi"}
+      - {name: memory-limit, value: "2Gi"}
+      - {name: cpu-limit, value: "1"}
+  templates:
+      - name: main
+        dag:
+          tasks:
+            - name: load
+              templateRef: {name: azalea, template: main}
+              arguments:
+                parameters:
+                  - {name: dataset, value: "stock/brands"}
+                  - {name: start-time, value: "{{workflow.parameters.start-time}}"}
+                  - {name: end-time, value: "{{workflow.parameters.end-time}}"}
+                  - {name: keys, value: "{{workflow.parameters.keys}}"}
+                  - {name: labels, value: "{{workflow.parameters.labels}}"}
+                  - {name: update-keys, value: "{{workflow.parameters.update-keys}}"}
+                  - {name: reload, value: "{{workflow.parameters.reload}}"}
+                  - {name: fail-under, value: "{{workflow.parameters.fail-under}}"}
+                  - name: variables
+                    value: |-
+                      anthropic_api_key=<% anthropic_api_key %>
+                      model={{workflow.parameters.model}}
+                      effort={{workflow.parameters.effort}}
+                      max_searches={{workflow.parameters.max-searches}}
+                      max_fetches={{workflow.parameters.max-fetches}}
+                      max_content_tokens={{workflow.parameters.max-content-tokens}}
+                      max_continuations={{workflow.parameters.max-continuations}}
+                      max_tokens={{workflow.parameters.max-tokens}}
+                      poll_interval={{workflow.parameters.poll-interval}}
+                      batch_size={{workflow.parameters.batch-size}}
+                      batch_ids={{workflow.parameters.batch-ids}}
+                  - {name: cpu-request, value: "{{workflow.parameters.cpu-request}}"}
+                  - {name: memory-request, value: "{{workflow.parameters.memory-request}}"}
+                  - {name: memory-limit, value: "{{workflow.parameters.memory-limit}}"}
+                  - {name: cpu-limit, value: "{{workflow.parameters.cpu-limit}}"}
+                  - {name: active-deadline-seconds, value: "172800"}  # 48h
